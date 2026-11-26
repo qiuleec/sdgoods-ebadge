@@ -204,8 +204,14 @@ void app_main(void)
      *   （见 sdgoods_lcd.h 的弹跳预算说明）。若 WiFi/BLE 先于 LVGL 初始化，
      *   LVGL 建缓冲时内部 DMA 最大连续块只剩 ~10KB，随后界面一建就掉到 ~1.4KB，
      *   整屏 flush 分片分配失败 -> 屏幕不更新（「下滑没有控制中心」「打不开 app0」）。 */
-    ESP_ERROR_CHECK(sdgoods_wifi_init());
-    ESP_ERROR_CHECK(sdgoods_ble_init());
+    /* ⚡ 启动耗时优化（2026-11-26）：本工程**只用音频**。
+     *   老代码在这里同步 wifi_init + ble_init，开机要等这两套栈全部起完（BLE 尤其贵，
+     *   要 BT controller + bluedroid init）才画首屏 —— 用户看到的「进应用慢」大半来自这里，
+     *   而吧唧开机时根本不需要射频：热点/传图是**用户点屏幕之后**才起的事。
+     *   ⇒ 热点的初始化走 badge_httpd 自己的懒初始化（badge_httpd_start → ap_radio_up →
+     *     sdgoods_wifi_init，本来就存在，入口是 svc_start_task 独立任务，不阻塞 UI）。
+     *   BLE 吧唧完全不用（没有蓝牙扫描页），直接不初始化。
+     *   ⚠️ 音频仍必须排在 LVGL/触摸之后（内存/DMA 预算见上）。 */
     ESP_ERROR_CHECK(sdgoods_audio_init());
 
     /* 中文 fallback 已在编译期写入 si_yuan 图标字体的 .fallback 字段
@@ -236,12 +242,12 @@ void app_main(void)
 
     sdgoods_app_shell_init();   /* 应用标准框架（共享音量等），须在 sdgoods_audio_init 之后 */
 
-    /* 持久化数据示例：appdata(FAT) 可用就写文件，否则退 NVS 键值。
-       ⚠️ 刻意排在 LVGL/WiFi/BLE 之后 —— 挂载 FAT + 磨损均衡会**常驻**占一块内部 RAM，
-       而内部 DMA 最大连续块是显示管线的硬预算（见 sdgoods_lcd.h 的弹跳预算）。
-       放在前面会把 LVGL 建缓冲时的余量压掉，正是 2026-09-19 那次「app 打不开 /
-       下滑没有控制中心」的成因。本模块开机日志会打出挂载后的余量便于核对。 */
-    app_data_store_init();
+    /* ⚡ 启动耗时优化（2026-11-26）：原来这里调 app_data_store_init()（平台示例：
+     *   挂载 appdata FAT + 写一次开机计数）。吧唧自己的数据由 badge_store 直接管理
+     *   （ui_badge_start → badge_store_init 里挂载 + 扫目录），与控制中心 Data 页
+     *   读的是同一份 FAT，且这里的开机计数没有任何界面或逻辑在读 ⇒ 去掉。
+     *   对照实现仍留在 main/app_data_store.c，要用再调。 */
+    /* app_data_store_init(); */
 
     sdgoods_lvgl_loop();      /* 永不返回：sdgoods_power_key_poll + lv_timer_handler + apps_poll */
 }
