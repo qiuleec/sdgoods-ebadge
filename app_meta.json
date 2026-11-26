@@ -1,0 +1,8 @@
+{
+  "_note": "应用元信息。name_zh 只用于市场/平台展示、不进设备 UI；name_en = project() = 设备端 app_id（appdata 目录名）。发布时读这里填「名称」，不要再问一遍。",
+  "name_zh": "电子吧唧",
+  "name_en": "EBADGE",
+  "project": "EBADGE",
+  "app_id": "EBADGE",
+  "version": "1.0.0"
+}

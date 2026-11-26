@@ -1,0 +1,696 @@
+/*
+ * 谷仓共创计划 · 谷仓 SDGOODS 开放平台基础工程
+ * 应用层示例
+ * https://github.com/SDGOODS/SDGOODS-ESP32S3
+ *
+ * Copyright (c) 2026 深圳希德创新网络有限公司 (SDGOODS)
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * 本文件属于应用层，以 Apache-2.0 发布：可自由商用、可闭源分发，
+ * 只需保留本声明并携带 NOTICE 文件。详见 LICENSING.md。
+ */
+
+/*
+ * ui_badge.c ——「电子吧唧」应用
+ *
+ * 交互（全部由 ui_badge_poll 轮询触摸缓存判定，不依赖 LVGL 事件派发）：
+ *   · 左右滑动：向左 = 下一张，向右 = 上一张
+ *   · 轻点整屏任意处：开/关「传图服务」并把 SSID + 网址浮层亮出来（原来那个
+ *     底部小圆点太小、真机点不到，已删除 —— 现在整块屏幕就是按钮）
+ *   · 长按 1.2 秒：退出应用回主页（不用去找电源键，也不怕把设备按成睡眠）
+ *   · 有图片时按「轮播间隔」自动切换（间隔在手机网页里改，0 = 不自动切）
+ *   · 顶部小字：第几张 / 总数，只在切换图片后显示 1.8 秒，之后自隐
+ *
+ * 为什么改成轮询而不是 lv_obj_add_event_cb：
+ *   真机反馈「滑动没生效」。用合成触摸（sdgoods_tap_synth）能稳定复现成功，
+ *   但真实手指快速一划只有 1~3 个采样点，且 LVGL 在位移超过 scroll_limit(24px)
+ *   之后会走滚动分支（scroll_obj），事件路径随手指速度而变 —— 事件式写在实验室
+ *   里过、到手上就时灵时不灵。平台的触摸缓存（sdgoods_touch_get_state/point）
+ *   是驱动每 10~30ms 直接写入的，轮询它等价于自己读硬件，最稳。
+ *
+ * 文字一律 ASCII：这颗芯片的中文字体是**子集字体**（只含仓库里出现过的汉字），
+ * 这里写中文会出现方框。要中文就得重跑 tools/gen_fonts.py，属于另一件事。
+ */
+
+#include "ui_badge.h"
+
+#include <stdio.h>
+#include <string.h>
+
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "lvgl.h"
+
+#include "sdgoods_board.h"    /* 平台层：屏 / 外壳 / 触摸缓存（sdgoods_touch_get_*） */
+#include "sdgoods_cc.h"       /* sdgoods_cc_is_open：控制中心浮层开着时本应用不判手势 */
+#include "badge_httpd.h"
+#include "badge_store.h"
+
+LV_FONT_DECLARE(si_yuan_black_icon_14);
+LV_FONT_DECLARE(si_yuan_black_icon_16);
+
+static const char *TAG = "ui_badge";
+
+static lv_obj_t *s_scr;
+static lv_obj_t *s_img;      /* 静态图片 */
+static lv_obj_t *s_gif;      /* GIF 播放器（与 s_img 二选一） */
+static lv_obj_t *s_hint;     /* 没图时的提示 */
+static lv_obj_t *s_apinfo;   /* 热点开着时显示的 SSID / 网址 */
+static uint32_t   s_apinfo_shown_at; /* 热点提示条开始显示的时刻（0 = 未计时） */
+static bool       s_apinfo_dismissed; /* 提示条已自动隐藏：轮播重画时别再弹出来 */
+static volatile bool s_svc_starting;   /* 传图服务正在异步启动（见 toggle_service） */
+static char       s_apinfo_text[96];   /* 上一次写进提示条的文字（内容没变就不重设，避免每帧重绘） */
+static int        s_last_sta_state = -1;  /* 上一拍看到的 STA 状态 / IP，用来发现「刚连上 Wi-Fi」 */
+static char       s_last_sta_ip[20];
+
+static int     s_index;
+static int64_t s_last_switch_us;
+static int     s_known_count = -1;
+
+static void show_current(void);
+static void next_image(void);
+static void prev_image(void);
+static void toggle_service(void);
+
+/* ---- 触摸轮询（不依赖 LVGL 事件派发）---------------------------------------
+ * 为什么自己读触摸缓存：真机「滑动没生效」。合成触摸能稳定复现，但真实手指
+ * 快速一划只有 1~3 个采样点，LVGL 在位移超过 scroll_limit(24px) 后走滚动分支，
+ * 事件路径随手指速度而变 —— 事件式写法在实验室过、到手上时灵时不灵。
+ * sdgoods_touch_get_state()/get_point() 是触摸驱动每 10~30ms 直接写入的缓存，
+ * 轮询它等于自己读硬件，行为只取决于手指轨迹本身。
+ *
+ * 判定（松手时结算）：
+ *   |dx| ≥ 40 且 |dx| > |dy|   → 横滑：向左 = 下一张，向右 = 上一张
+ *   其余且按下时长 ≤ 600ms    → 轻点：开/关传图服务
+ *   按住 ≥ 1200ms             → 长按：退出应用（回主页），期间不再结算成点按
+ * 起点在屏幕最上面 55px 的按下**整段忽略**：那是外壳的控制中心下划区，
+ * 在这里再判一次会和「下滑开控制中心」抢手势。 */
+#define BADGE_SWIPE_MIN_PX   30
+#define BADGE_TAP_MAX_MS     600
+#define BADGE_LONGPRESS_MS  1200
+#define BADGE_TOP_ZONE       55
+static bool      s_touch_down;
+static bool      s_gesture_done;   /* 本轮按下已经消费（长按）*/
+static lv_point_t s_down_pt;
+static lv_point_t s_last_pt;
+static uint32_t  s_down_ms;
+static int32_t   s_swipe_dx;
+static int32_t   s_swipe_dy;
+
+/* ===========================================================================
+ * 状态文字
+ * ========================================================================= */
+
+
+/* 提示条文字只在内容真的变了才写：ui_badge_poll 每 ~8ms 调一次，无条件
+ * lv_label_set_text 会让 LVGL 一直重排/重绘，真机上表现为整体卡顿。 */
+static void set_apinfo_text(const char *txt)
+{
+    if (!s_apinfo) {
+        return;
+    }
+    if (strcmp(s_apinfo_text, txt) == 0) {
+        return;
+    }
+    snprintf(s_apinfo_text, sizeof(s_apinfo_text), "%s", txt);
+    lv_label_set_text(s_apinfo, s_apinfo_text);
+    /* 文字变了就重新贴回最前：整屏图片是后建的，不提前会被盖住（真机踩过）。 */
+    lv_obj_move_foreground(s_apinfo);
+}
+
+/* 设备在路由器上的地址。连上 Wi-Fi 后必须显示这个，不能再显示热点默认的
+ * 192.168.4.1 —— 手机连同一个路由器时，192.168.4.1 是打不开的。 */
+static bool sta_has_ip(void)
+{
+    return badge_httpd_sta_state() == 2 && badge_httpd_sta_ip()[0] != 0;
+}
+
+/* 屏幕上该显示的访问地址：连上路由器就是设备 IP，否则才是热点地址。 */
+static const char *display_url(void)
+{
+    static char buf[24];
+    if (sta_has_ip()) {
+        snprintf(buf, sizeof(buf), "http://%s/", badge_httpd_sta_ip());
+        return buf;
+    }
+    return badge_httpd_url();
+}
+
+static void update_hint(void)
+{
+    if (!s_hint) {
+        return;
+    }
+    /* 热点正在起（异步任务在跑）时不要动提示条：这时 badge_httpd_running() 还是 false，
+     * 下面会把它判成「关热点」而把 STARTING 提示立刻抹掉，用户就看不到任何反馈了。 */
+    if (s_svc_starting) {
+        return;
+    }
+
+    /* 有图 + 热点开着：图片照常铺满，只在底部压一行「连哪个、开哪个网址」，
+     * 传完图关掉热点这行就消失，不长期挡画面。 */
+    if (badge_httpd_running() && badge_store_count() > 0 && s_apinfo) {
+        char buf[96];
+        if (sta_has_ip()) {
+            /* 连上路由器：直接给设备在局域网里的 IP —— 这是手机真正要打开的地址 */
+            snprintf(buf, sizeof(buf), "DEVICE IP\nhttp://%s/", badge_httpd_sta_ip());
+        } else if (badge_httpd_sta_state() == 1) {
+            /* 正在连 Wi-Fi：先说清楚在连，地址等拿到 IP 会自动换成局域网地址 */
+            snprintf(buf, sizeof(buf), "CONNECTING WIFI...\n%s", badge_httpd_url());
+        } else if (badge_httpd_ap_on()) {
+            snprintf(buf, sizeof(buf), "%s\n%s", badge_httpd_ssid(), badge_httpd_url());
+        } else {
+            /* 热点关着、只走局域网：别再把 SSID 亮出来，只给地址 */
+            snprintf(buf, sizeof(buf), "LAN\n%s", badge_httpd_url());
+        }
+        set_apinfo_text(buf);
+        if (s_apinfo_dismissed) {
+            /* 已经自动收起了（或者这次是轮播/刷新重画），别再弹出来 */
+            lv_obj_add_flag(s_apinfo, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_clear_flag(s_apinfo, LV_OBJ_FLAG_HIDDEN);
+            if (s_apinfo_shown_at == 0u) {
+                s_apinfo_shown_at = lv_tick_get();
+            }
+        }
+    } else if (s_apinfo) {
+        lv_obj_add_flag(s_apinfo, LV_OBJ_FLAG_HIDDEN);
+        s_apinfo_shown_at = 0u;
+        s_apinfo_dismissed = false;   /* 关热点后清位，下次开再弹 */
+    }
+
+    if (badge_store_count() > 0) {
+        lv_obj_add_flag(s_hint, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
+    lv_obj_clear_flag(s_hint, LV_OBJ_FLAG_HIDDEN);
+
+    if (!badge_store_ready()) {
+        lv_label_set_text(s_hint, "NO DATA\nPARTITION");
+        return;
+    }
+    /* 提示分三种：热点直连 / 局域网（同一个路由器）/ 服务没开。
+     * 局域网这一档必须打设备真实 IP —— 手机连着同一个路由器时 192.168.4.1 打不开。 */
+    if (badge_httpd_running() && sta_has_ip()) {
+        char buf[96];
+        snprintf(buf, sizeof(buf), "SAME WIFI AS\nTHE BADGE\n\nOPEN\n%s", display_url());
+        lv_label_set_text(s_hint, buf);
+        return;
+    }
+    if (badge_httpd_running() && badge_httpd_sta_state() == 1) {
+        lv_label_set_text(s_hint, "CONNECTING WIFI...\n\nPLEASE WAIT");
+        return;
+    }
+    if (badge_httpd_running()) {
+        char buf[128];
+        snprintf(buf, sizeof(buf), "JOIN WIFI\n%s\n\nOPEN\n%s",
+                 badge_httpd_ssid(), badge_httpd_url());
+        lv_label_set_text(s_hint, buf);
+    } else {
+        lv_label_set_text(s_hint, "NO IMAGE\n\nTAP SCREEN\nTO UPLOAD");
+    }
+}
+
+/* ===========================================================================
+ * 显示
+ * ========================================================================= */
+
+static void stop_media(void)
+{
+    if (s_gif) {
+        lv_obj_del(s_gif);
+        s_gif = NULL;
+    }
+    if (s_img) {
+        lv_obj_del(s_img);
+        s_img = NULL;
+    }
+}
+
+static void show_current(void)
+{
+    stop_media();
+
+    const int n = badge_store_count();
+    if (n <= 0) {
+        update_hint();
+        return;
+    }
+    if (s_index < 0 || s_index >= n) {
+        s_index = 0;
+    }
+    update_hint();
+
+    const char *path = badge_store_path(s_index);
+    if (!path) {
+        return;
+    }
+
+    if (badge_store_is_gif(s_index)) {
+        s_gif = lv_gif_create(s_scr);
+        lv_gif_set_src(s_gif, path);
+        /* 动图**不做缩放**，按原始分辨率居中。
+         * 真机实测：lv_gif 每帧重绘 = 画布像素数；240x240 放大到 360x360 等于
+         * 62500 px/帧、70~80 ms/帧（日志 lvgl jank gap=80ms px=62500），
+         * 点击事件被拖到丢帧，连 AP 按钮都点不动。原地居中后每帧只画 240x240。
+         * 静态图仍可铺满 —— 它只画一次，不影响交互。 */
+        lv_obj_center(s_gif);
+    } else {
+        s_img = lv_img_create(s_scr);
+        lv_img_set_src(s_img, path);
+        /* ⚠️ 必须先 update_layout 再取宽高。
+         * lv_img_set_src() 只把图片头里的 w/h 记到 img->w/h 并标记 self-size 变了，
+         * 对象的 coords 要等下一次 layout 才更新 —— 这时 lv_obj_get_width() 还是 0。
+         * 以前直接取，w/h 恒为 0 ⇒ 跳过缩放 ⇒ 620x620 的图按 100% 画在 360 屏上，
+         * 四周被裁掉（真机现象：「图片没显示全」）。 */
+        lv_obj_update_layout(s_img);
+        /* 短边铺满：LVGL 8 的 zoom 单位是 1/256，25600 = 100%（原尺寸） */
+        const uint32_t w = lv_obj_get_width(s_img);
+        const uint32_t h = lv_obj_get_height(s_img);
+        if (w > 0 && h > 0) {
+            int32_t sw = (int32_t)((360u * 256u) / w);
+            int32_t sh = (int32_t)((360u * 256u) / h);
+            int32_t zoom = (sw > sh) ? sw : sh;
+            if (zoom < 16) {
+                zoom = 16;
+            }
+            if (zoom > 2560) {
+                zoom = 2560;
+            }
+            if (zoom != 256) {
+                lv_img_set_zoom(s_img, (uint16_t)zoom);   /* 256 = 100%：别调，避免走 transform 分支 */
+            }
+        }
+        lv_obj_center(s_img);
+    }
+
+    /* ⚠️ 图片/动图是整屏铺满的，创建在底部控件**之后** ⇒ 层级更高，会把热点
+     * 点击区和提示文字整个盖住。真机上表现为「点到图片上、切了下一张，热点却
+     * 毫无反应」（日志里只有 gesture synth，没有 badge_httpd 任何输出）。
+     * 每次画完媒体都把这两个提到最前面。 */
+    if (s_apinfo) {
+        lv_obj_move_foreground(s_apinfo);
+    }
+
+    ESP_LOGI(TAG, "show %d/%d: %s", s_index + 1, n, badge_store_name(s_index));
+}
+
+/* ===========================================================================
+ * 交互
+ * ========================================================================= */
+
+static void next_image(void)
+{
+    const int n = badge_store_count();
+    if (n <= 0) {
+        return;
+    }
+    s_index = (s_index + 1) % n;
+    s_last_switch_us = esp_timer_get_time();
+    show_current();
+}
+
+static void prev_image(void)
+{
+    const int n = badge_store_count();
+    if (n <= 0) {
+        return;
+    }
+    s_index = (s_index + n - 1) % n;
+    s_last_switch_us = esp_timer_get_time();
+    show_current();
+}
+
+/* ---- 手势识别（轮询触摸缓存）----------------------------------------------
+ * 每个 ui_badge_poll（约 2ms 一次）读一次触摸状态，自己维护按下 → 移动 → 松手
+ * 的过程。松手时一次性结算，不做任何"边滑边判"，因此不受采样率影响：
+ *   · 位移取「松手点 - 按下点」，与中间丢了多少帧无关
+ *   · 长按在按住期间就触发并标记 s_gesture_done，松手不再结算成点按
+ * 起点落在最上面 55px 的按下整段丢弃（那是外壳的控制中心下划区）。 */
+static void gesture_poll(void)
+{
+    /* 控制中心是盖在整个屏上的浮层，它自己有点按语义。它开着时本应用一律不判手势，
+     * 否则「在 CC 上点 Settings」会被这里当成「轻点开传图服务」。 */
+    if (sdgoods_cc_is_open()) {
+        s_touch_down = false;
+        s_gesture_done = false;
+        return;
+    }
+
+    lv_indev_state_t st = sdgoods_touch_get_state();
+    lv_point_t p;
+    sdgoods_touch_get_point(&p);
+
+    if (st == LV_INDEV_STATE_PRESSED) {
+        if (!s_touch_down) {
+            s_touch_down = true;
+            s_gesture_done = false;
+            s_down_pt = p;
+            s_last_pt = p;
+            s_down_ms = lv_tick_get();
+            s_swipe_dx = 0;
+            s_swipe_dy = 0;
+            if (p.y < BADGE_TOP_ZONE) {
+                s_gesture_done = true;   /* 顶部区域归外壳（下滑开控制中心） */
+            }
+            return;
+        }
+        s_swipe_dx = (int32_t)p.x - (int32_t)s_down_pt.x;
+        s_swipe_dy = (int32_t)p.y - (int32_t)s_down_pt.y;
+        s_last_pt = p;
+        const int32_t adx = s_swipe_dx < 0 ? -s_swipe_dx : s_swipe_dx;
+        const int32_t ady = s_swipe_dy < 0 ? -s_swipe_dy : s_swipe_dy;
+
+        /* ★ 滑动**在按住期间就结算**，不等松手。
+         * 为什么改：真机反馈「滑动页不生效」。松手才判的话，用户滑完手指离开、
+         * 界面还要再花 200ms~1.2s 解码 PNG，整段时间看着像「没反应」；而且很多
+         * 人滑一下手指只走 40~60px，落在阈值边缘时松手瞬间的坐标抖动还会把
+         * |dx| 抹掉。现在只要横向位移到达阈值就立刻翻页并把这一轮标记为已消费，
+         * 松手时不再重复结算 —— 手指还没抬起来图就已经换了。 */
+        if (!s_gesture_done && adx >= BADGE_SWIPE_MIN_PX && adx > ady &&
+            badge_store_count() > 0) {
+            s_gesture_done = true;
+            ESP_LOGI(TAG, "swipe %s (%d px, %ums, during press)",
+                     s_swipe_dx < 0 ? "left -> next" : "right -> prev",
+                     (int)s_swipe_dx, (unsigned)lv_tick_elaps(s_down_ms));
+            if (s_swipe_dx < 0) {
+                next_image();
+            } else {
+                prev_image();
+            }
+            return;
+        }
+
+        /* 长按：按住够久就退出应用（一次性，松手不再触发别的动作） */
+        if (!s_gesture_done && lv_tick_elaps(s_down_ms) >= BADGE_LONGPRESS_MS) {
+            s_gesture_done = true;
+            ESP_LOGI(TAG, "long press -> exit badge app");
+            ui_badge_close();
+        }
+        return;
+    }
+
+    /* 松手 */
+    if (!s_touch_down) {
+        return;
+    }
+    s_touch_down = false;
+    if (s_gesture_done) {
+        s_gesture_done = false;
+        return;
+    }
+
+    const int32_t adx = s_swipe_dx < 0 ? -s_swipe_dx : s_swipe_dx;
+    const int32_t ady = s_swipe_dy < 0 ? -s_swipe_dy : s_swipe_dy;
+    const uint32_t held = lv_tick_elaps(s_down_ms);
+
+    if (adx >= BADGE_SWIPE_MIN_PX && adx > ady) {
+        if (badge_store_count() <= 0) {
+            return;
+        }
+        ESP_LOGI(TAG, "swipe %s (%d px, %ums)", s_swipe_dx < 0 ? "left -> next" : "right -> prev",
+                 (int)s_swipe_dx, (unsigned)held);
+        if (s_swipe_dx < 0) {
+            next_image();           /* 手指向左 = 看下一张 */
+        } else {
+            prev_image();           /* 手指向右 = 看上一张 */
+        }
+        return;
+    }
+
+    if (held <= BADGE_TAP_MAX_MS && adx < BADGE_SWIPE_MIN_PX && ady < BADGE_SWIPE_MIN_PX) {
+        ESP_LOGI(TAG, "tap (%d,%d) -> toggle transfer service", (int)s_down_pt.x, (int)s_down_pt.y);
+        toggle_service();
+    }
+}
+
+/* 起热点/起 httpd 是**阻塞**的：sdgoods_wifi_init + esp_wifi_start + httpd_start
+ * 真机实测 1.0~1.4 秒。原来直接在 LVGL 线程里同步调，于是：
+ *   · 点下去之后 1 秒多界面完全没反应（用户反馈「要等很久 1-2 秒」）；
+ *   · 这段时间里触摸轮询也停了，紧接着的第二次点击被判成「上一次还没结束」，
+ *     表现就是「只有第一次点击生效」。
+ * 现在丢给独立任务去起，LVGL 线程立刻返回并在屏幕上打出 STARTING 提示，
+ * 起来之后再用 sdgoods_lvgl_post 回到 LVGL 线程更新提示条。 */
+static void svc_started_cb(void *arg)
+{
+    (void)arg;
+    s_svc_starting = false;
+    update_hint();
+}
+
+static void svc_start_task(void *arg)
+{
+    (void)arg;
+    const esp_err_t err = badge_httpd_start();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "start AP failed: %s", esp_err_to_name(err));
+    }
+    /* 回 LVGL 线程改 UI（本任务绝不能碰 LVGL） */
+    if (!sdgoods_lvgl_post(svc_started_cb, NULL)) {
+        s_svc_starting = false;
+    }
+    vTaskDelete(NULL);
+}
+
+/* 轻点整屏 = 开关「传图服务」（原来的底部小圆点，太小点不到，已删）：
+ *   · 服务没起 → 起服务（顺带开热点），并把 SSID / 网址浮层亮出来
+ *   · 服务已在跑 → 只把浮层重新亮出来（用户就是想再看一眼地址），不关服务。
+ *     关服务改成连点两下太容易误触，也让「点一下看 IP」这个最常见的诉求变成关机。 */
+static void toggle_service(void)
+{
+    if (!badge_httpd_running()) {
+        if (s_svc_starting) {
+            ESP_LOGI(TAG, "AP is already starting, ignore tap");
+            return;
+        }
+        /* 每次手动开热点都重新弹一次 SSID/网址，然后照样自隐 */
+        s_apinfo_dismissed = false;
+        s_apinfo_shown_at = 0u;
+        s_svc_starting = true;
+        /* 立刻给反馈：热点还在起，屏幕上就已经有字了 */
+        if (s_apinfo) {
+            snprintf(s_apinfo_text, sizeof(s_apinfo_text), "%s", "STARTING HOTSPOT...");
+            lv_label_set_text(s_apinfo, s_apinfo_text);
+            lv_obj_clear_flag(s_apinfo, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_move_foreground(s_apinfo);
+        }
+        if (xTaskCreate(svc_start_task, "badge_svc", 6144, NULL, 5, NULL) != pdPASS) {
+            ESP_LOGE(TAG, "cannot create svc task");
+            s_svc_starting = false;
+            (void)badge_httpd_start();     /* 退路：同步起（慢但能用） */
+        }
+        return;
+    }
+    /* 已经开着 → 只把地址浮层重新亮出来（并重新计时 5 秒自隐）。
+     * 真机反馈的诉求是「点一下看设备当前 IP」，不是「点一下就关掉服务」；
+     * 以前点一下直接 badge_httpd_stop()，地址没看清服务就没了。 */
+    s_apinfo_dismissed = false;
+    s_apinfo_shown_at = lv_tick_get();
+    update_hint();
+    if (s_apinfo) {
+        lv_obj_clear_flag(s_apinfo, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_foreground(s_apinfo);
+    }
+    ESP_LOGI(TAG, "tap: show address (%s)", display_url());
+    return;
+}
+
+/* ===========================================================================
+ * 生命周期
+ * ========================================================================= */
+
+static void on_menu_exit(void)
+{
+    badge_httpd_stop();          /* 退出应用一定关热点：省电，也不长期占射频 */
+    stop_media();
+    if (s_scr) {
+        lv_obj_del(s_scr);
+        s_scr = NULL;
+    }
+    s_img = NULL;
+    s_gif = NULL;
+    s_hint = NULL;
+    s_apinfo = NULL;
+    s_touch_down = false;
+    s_gesture_done = false;
+    ESP_LOGI(TAG, "closed");
+}
+
+void ui_badge_start(void)
+{
+    if (s_scr) {
+        lv_scr_load(s_scr);
+        return;
+    }
+
+    (void)badge_store_init();
+
+    s_scr = lv_obj_create(NULL);
+    lv_obj_set_style_bg_color(s_scr, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(s_scr, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_scr, 0, 0);
+    lv_obj_clear_flag(s_scr, LV_OBJ_FLAG_SCROLLABLE);
+
+    s_hint = lv_label_create(s_scr);
+    lv_label_set_text(s_hint, "");
+    lv_obj_set_style_text_font(s_hint, &si_yuan_black_icon_16, 0);
+    lv_obj_set_style_text_color(s_hint, lv_color_hex(0xB0B0B0), 0);
+    lv_obj_set_style_text_align(s_hint, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_center(s_hint);
+
+
+    /* 热点开着时压在底部的「连哪个 / 开哪个网址」，关掉热点就消失。
+     * 原来的 44x44 透明点击区 + 10x10 小圆点已删除：真机反馈「按钮太小，点不到」，
+     * 现在整块屏幕就是按钮（见 gesture_poll 的轻点判定）。 */
+    s_apinfo = lv_label_create(s_scr);
+    lv_label_set_text(s_apinfo, "");
+    lv_obj_set_style_text_font(s_apinfo, &si_yuan_black_icon_14, 0);
+    lv_obj_set_style_text_color(s_apinfo, lv_color_hex(0xE8E8EC), 0);
+    lv_obj_set_style_text_align(s_apinfo, LV_TEXT_ALIGN_CENTER, 0);
+    /* 半透明底，压在图上也能看清；只显示几秒就走（见 ui_badge_poll），不长期挡画面 */
+    lv_obj_set_style_bg_color(s_apinfo, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(s_apinfo, (lv_opa_t)150, 0);
+    lv_obj_set_style_radius(s_apinfo, 10, 0);
+    lv_obj_set_style_pad_all(s_apinfo, 8, 0);
+    lv_obj_align(s_apinfo, LV_ALIGN_BOTTOM_MID, 0, -70);
+    lv_obj_clear_flag(s_apinfo, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(s_apinfo, LV_OBJ_FLAG_HIDDEN);
+
+    /* 不绑任何 LVGL 触摸事件：手势全部由 gesture_poll() 轮询触摸缓存完成。
+     * 这里只把屏的 CLICKABLE 清掉，免得 LVGL 自己去抢按下/滚动状态
+     * （抢了会让 s_hint / s_apinfo 这些 label 的分支行为随手指速度变化，
+     *  正是上一版「滑动时灵时不灵」的来源）。 */
+    lv_obj_clear_flag(s_scr, LV_OBJ_FLAG_CLICKABLE);
+
+    lv_scr_load(s_scr);
+
+    /* ★ 接入标准应用框架（bind 必须在 lv_scr_load 之后） */
+    sdgoods_app_shell_bind(s_scr);
+    sdgoods_app_shell_set_exit_cb(on_menu_exit);
+
+    s_index = 0;
+    s_last_switch_us = esp_timer_get_time();
+    s_known_count = badge_store_count();
+    s_touch_down = false;
+    s_gesture_done = false;
+    show_current();
+    ESP_LOGI(TAG, "start (%d image(s), interval=%ds)", s_known_count, badge_store_interval());
+}
+
+void ui_badge_poll(void)
+{
+    if (!s_scr) {
+        return;
+    }
+
+    gesture_poll();
+
+    /* Wi-Fi 状态变化（正在连 → 拿到 IP / 掉线）要立刻反映到提示条上：
+     * 连上路由器后屏幕给的地址必须是设备真实 IP，不能停在 192.168.4.1。 */
+    if (badge_httpd_running()) {
+        const int st = badge_httpd_sta_state();
+        const char *ip = badge_httpd_sta_ip();
+        if (st != s_last_sta_state || strcmp(ip, s_last_sta_ip) != 0) {
+            const bool just_got_ip = (st == 2 && ip[0] != 0 && s_last_sta_state != 2);
+            s_last_sta_state = st;
+            snprintf(s_last_sta_ip, sizeof(s_last_sta_ip), "%s", ip);
+            ESP_LOGI(TAG, "wifi state %d ip='%s'", st, ip);
+            update_hint();
+            if (just_got_ip) {
+                /* 刚连上：把地址亮 5 秒，用户不用点也能看到 IP */
+                s_apinfo_dismissed = false;
+                s_apinfo_shown_at = lv_tick_get();
+                if (s_apinfo) {
+                    lv_obj_clear_flag(s_apinfo, LV_OBJ_FLAG_HIDDEN);
+                    lv_obj_move_foreground(s_apinfo);
+                }
+            }
+        }
+    }
+
+    /* 手机上传 / 删除后刷新列表。
+     * ⚠️ 判据必须用 s_known_count（上一次**画出来**的数量），不能用「rescan 前后」——
+     *    badge_store_writer_close() 里已经 rescan 过一次，上传成功时这里 before 就已经是新值，
+     *    "after != before" 恒为假 ⇒ 界面停在提示页不刷新（真机踩过：上传成功但屏上没图）。 */
+    if (badge_httpd_take_dirty()) {
+        badge_store_rescan();
+        const int after = badge_store_count();
+        ESP_LOGI(TAG, "list changed: shown=%d now=%d", s_known_count, after);
+        if (after <= 0) {
+            s_index = 0;
+        } else if (after > s_known_count && s_known_count >= 0) {
+            /* 刚传完就切到刚传的那张（排在最后）：上传完立刻能看到结果，
+             * 不用等轮播转一圈，也不用反复点屏幕。 */
+            s_index = after - 1;
+        } else if (s_index >= after) {
+            s_index = after - 1;
+        }
+        show_current();
+        s_known_count = after;
+        s_last_switch_us = esp_timer_get_time();
+    }
+
+    /* 热点提示条显示 5 秒后自隐：SSID 看一眼就够，之后只留那个金色小圆点 */
+    if (s_apinfo && s_apinfo_shown_at != 0u && lv_tick_elaps(s_apinfo_shown_at) >= 5000u) {
+        lv_obj_add_flag(s_apinfo, LV_OBJ_FLAG_HIDDEN);
+        s_apinfo_shown_at = 0u;
+        s_apinfo_dismissed = true;
+    }
+
+    /* 自动轮播（GIF 自己会动，不参与轮播间隔） */
+    const int n = badge_store_count();
+    const int iv = badge_store_interval();
+    if (n > 1 && iv > 0 && !badge_store_is_gif(s_index)) {
+        if (esp_timer_get_time() - s_last_switch_us >= (int64_t)iv * 1000000) {
+            next_image();
+        }
+    }
+}
+
+bool ui_badge_is_open(void)
+{
+    /* ★ 必须判「当前活动屏是不是我」，不能只判 s_scr 非空。
+     * 上一版只判非空，于是：电源键短按 → 回主页，但 s_scr 对象还在（只是没被显示），
+     * ui_app_power_short_handler 里 ui_badge_is_open() 仍返回 true ⇒ 之后每一次短按
+     * 都被这个应用吃掉，永远到不了「主页深睡」那一级 —— 这就是用户说的
+     * 「点返回总要点很多次」。判活动屏后，一次返回即彻底退出。 */
+    return s_scr != NULL && lv_scr_act() == s_scr;
+}
+
+/* 电源键短按「应用内一级返回」：地址浮层亮着 → 先收起它（不退出应用）。
+ * 其余情况返回 false，把短按交给平台默认导航
+ * （多应用模式下 = 退出到启动器，这正是用户想要的「按一下回启动器」）。 */
+bool ui_badge_back(void)
+{
+    if (!ui_badge_is_open()) {
+        return false;
+    }
+    if (s_apinfo && s_apinfo_shown_at != 0u) {
+        lv_obj_add_flag(s_apinfo, LV_OBJ_FLAG_HIDDEN);
+        s_apinfo_shown_at = 0u;
+        s_apinfo_dismissed = true;
+        ESP_LOGI(TAG, "power short: hide address overlay");
+        return true;
+    }
+    return false;
+}
+
+/* 退出应用。
+ * ⚠️ 单应用固件里「主页」就是本应用自己（apps_registry 的 home_show/apps_show 都指向
+ *    ui_badge_start），所以 sdgoods_app_shell_leave(true) 只是「回到同一屏」——
+ *    紧接着 on_menu_exit 又把 s_scr 删掉，屏上什么都没变（真机反馈的「长按退出失效」）。
+ *    被启动器装进 ota 槽运行时（MULTI），正确退出是回启动器：写 otadata + 重启，成功不返回。 */
+void ui_badge_close(void)
+{
+    if (!s_scr) {
+        return;
+    }
+    if (sdgoods_device_is_multi_app_mode()) {
+        if (sdgoods_multi_app_exit_to_launcher()) {
+            return;         /* 已重启回启动器（正常不返回） */
+        }
+    }
+    sdgoods_app_shell_leave(true);   /* 单应用/宿主模式：回到本应用（语义上无上级） */
+}
