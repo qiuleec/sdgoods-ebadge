@@ -181,7 +181,9 @@ static void update_hint(void)
         s_apinfo_dismissed = false;   /* 关热点后清位，下次开再弹 */
     }
 
-    if (badge_store_count() > 0) {
+    /* 只有「有能显示的图」时才藏提示；全是坏文件（历史截断）要显式告诉用户
+     * 去网页上删掉，否则屏幕上是一片黑/白，没人知道该干什么。 */
+    if (badge_store_good_count() > 0) {
         lv_obj_add_flag(s_hint, LV_OBJ_FLAG_HIDDEN);
         return;
     }
@@ -189,6 +191,12 @@ static void update_hint(void)
 
     if (!badge_store_ready()) {
         lv_label_set_text(s_hint, "NO DATA\nPARTITION");
+        return;
+    }
+    /* 目录里有文件但全都过不了自校验（历史截断的 .bin）：不能画 —— 画出来就是一屏
+     * 白底 "No data"。直接告诉用户去网页删掉那几张。 */
+    if (badge_store_count() > 0) {
+        lv_label_set_text(s_hint, "IMAGE FILE BROKEN\n\nOPEN THE WEB PAGE\nAND DELETE IT");
         return;
     }
     /* 提示分三种：热点直连 / 局域网（同一个路由器）/ 服务没开。
@@ -238,8 +246,15 @@ static void show_current(void)
         update_hint();
         return;
     }
-    if (s_index < 0 || s_index >= n) {
-        s_index = 0;
+    /* 当前下标可能指向坏文件（历史截断的 .bin）：换成下一个可用的，
+     * 一个可用都没有就当作「没有图」处理，只显示上传提示，绝不去解码它。 */
+    if (s_index < 0 || s_index >= n || badge_store_is_bad(s_index)) {
+        const int idx = badge_store_next_good(s_index < 0 ? 0 : s_index);
+        if (idx < 0) {
+            update_hint();
+            return;
+        }
+        s_index = idx;
     }
     update_hint();
 
@@ -301,13 +316,19 @@ static void show_current(void)
  * 交互
  * ========================================================================= */
 
+/* 翻页要跳过「坏文件」（.bin 头校验不通过的历史截断文件）。
+ * 这类文件显示出来就是整屏白底 "No data"，看着像应用坏了 —— 不能让它占住画面，
+ * 但也不能悄悄删掉用户的数据：留在目录里，网页上标出来让人自己删。 */
 static void next_image(void)
 {
-    const int n = badge_store_count();
-    if (n <= 0) {
+    if (badge_store_count() <= 0) {
         return;
     }
-    s_index = (s_index + 1) % n;
+    const int idx = badge_store_next_good((s_index + 1) % badge_store_count());
+    if (idx < 0) {
+        return;
+    }
+    s_index = idx;
     s_last_switch_us = esp_timer_get_time();
     show_current();
 }
@@ -318,7 +339,19 @@ static void prev_image(void)
     if (n <= 0) {
         return;
     }
-    s_index = (s_index + n - 1) % n;
+    /* next_good 只往前走，回退就从前面 n-1 个里挑最后一个可用的 */
+    int idx = -1;
+    for (int k = 1; k <= n; k++) {
+        const int cand = (s_index + n - k) % n;
+        if (!badge_store_is_bad(cand)) {
+            idx = cand;
+            break;
+        }
+    }
+    if (idx < 0) {
+        return;
+    }
+    s_index = idx;
     s_last_switch_us = esp_timer_get_time();
     show_current();
 }

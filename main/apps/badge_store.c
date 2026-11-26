@@ -71,6 +71,7 @@ typedef struct {
     char path[176];               /* LVGL 路径 S:/appdata/.../badge/xxx.png */
     char fspath[176];             /* 裸路径 /appdata/.../badge/xxx.png（fopen 用） */
     bool gif;
+    bool bad;                     /* .bin 头/长度不合格（历史截断文件）：轮播跳过，网页标红可删 */
 } badge_file_t;
 
 static badge_file_t s_files[BADGE_MAX_FILES];
@@ -249,6 +250,49 @@ static bool has_ext(const char *name, const char *ext)
     return true;
 }
 
+/* 校验 .bin（LVGL 原生位图）的 4 字节自描述头与真实字节数是否对得上。
+ *
+ * 真机踩过白屏：设备上三个 .bin 头里都写着 360x360，实际只有 4096 字节
+ * （= 上传分块大小），LVGL 读不满像素就画一块白底 "No data" —— 用户看到的是
+ * 「整个应用坏了」。所以：写盘后必须回读校验，不合格的直接删掉并报错；
+ * 扫描目录时也标出来，轮播跳过它，别让它把屏幕占成白屏。
+ *
+ * 头格式（lv_img_header_t 的位域，小端 32 位）：
+ *     cf 5 | always_zero 3 | reserved 2 | w 11 | h 11
+ * cf 必须是 4 = LV_IMG_CF_TRUE_COLOR（3 是 RAW_CHROMA_KEYED，内置解码器不认）。 */
+static bool bin_header_ok(const char *fspath, size_t filesz, uint32_t *out_w, uint32_t *out_h)
+{
+    if (!fspath || filesz < 4u) {
+        return false;
+    }
+    FILE *fp = fopen(fspath, "rb");
+    if (!fp) {
+        return false;
+    }
+    uint8_t hdr[4] = {0, 0, 0, 0};
+    const size_t got = fread(hdr, 1, sizeof(hdr), fp);
+    fclose(fp);
+    if (got != sizeof(hdr)) {
+        return false;
+    }
+    const uint32_t v = (uint32_t)hdr[0] | ((uint32_t)hdr[1] << 8) |
+                       ((uint32_t)hdr[2] << 16) | ((uint32_t)hdr[3] << 24);
+    const uint32_t cf = v & 0x1Fu;
+    const uint32_t w  = (v >> 10) & 0x7FFu;
+    const uint32_t h  = (v >> 21) & 0x7FFu;
+    if (out_w) {
+        *out_w = w;
+    }
+    if (out_h) {
+        *out_h = h;
+    }
+    if (cf != 4u || w == 0 || h == 0) {
+        return false;
+    }
+    const size_t need = 4u + (size_t)w * (size_t)h * sizeof(lv_color_t);
+    return filesz >= need;
+}
+
 static bool is_supported(const char *name)
 {
     /* 支持三种：
@@ -298,6 +342,18 @@ int badge_store_rescan(void)
         snprintf(f->path, sizeof(f->path), "%c:%.95s/%.39s", FS_LETTER, s_dir, e->d_name);
         snprintf(f->fspath, sizeof(f->fspath), "%.95s/%.39s", s_dir, e->d_name);
         f->gif = has_ext(e->d_name, "gif");
+        /* .bin 必须自校验：真机上出现过「头写 360x360、实际只存了 4096 字节」的
+         * 截断文件，LVGL 读不满像素就整屏白底 "No data"。坏文件留在目录里
+         * （让用户在网页上能看到并删掉），但轮播要跳过它。 */
+        f->bad = false;
+        if (has_ext(e->d_name, "bin")) {
+            uint32_t bw = 0, bh = 0;
+            if (!bin_header_ok(f->fspath, (size_t)st.st_size, &bw, &bh)) {
+                f->bad = true;
+                ESP_LOGW(TAG, "bad bin (truncated/bad header): %s (%u bytes)",
+                         e->d_name, (unsigned)st.st_size);
+            }
+        }
         s_count++;
     }
     closedir(d);
@@ -339,6 +395,37 @@ const char *badge_store_name(int idx)
 bool badge_store_is_gif(int idx)
 {
     return (idx >= 0 && idx < s_count) ? s_files[idx].gif : false;
+}
+
+bool badge_store_is_bad(int idx)
+{
+    return (idx >= 0 && idx < s_count) ? s_files[idx].bad : false;
+}
+
+int badge_store_good_count(void)
+{
+    int n = 0;
+    for (int i = 0; i < s_count; i++) {
+        if (!s_files[i].bad) {
+            n++;
+        }
+    }
+    return n;
+}
+
+int badge_store_next_good(int from)
+{
+    if (s_count <= 0) {
+        return -1;
+    }
+    int i = (from < 0) ? 0 : from;
+    for (int k = 0; k < s_count; k++) {
+        const int idx = (i + k) % s_count;
+        if (!s_files[idx].bad) {
+            return idx;
+        }
+    }
+    return -1;
 }
 
 bool badge_store_ready(void)
@@ -483,6 +570,20 @@ esp_err_t badge_store_writer_close(badge_writer_t *w, bool keep)
             err = ESP_FAIL;
         }
     } else {
+        /* ★ .bin 一定要在「临时文件已经落盘」之后自校验再改名。
+         * 真机踩过：文件头写着 360x360，实际只写进 4096 字节，改名成功、日志还打
+         * "saved"，然后屏幕上是一整块白底 "No data" —— 用户只会说「应用坏了」。
+         * 这里宁可判失败（删临时文件、回 500），也不要留一个坏文件在目录里。 */
+        if (has_ext(w->final_path, "bin")) {
+            uint32_t bw = 0, bh = 0;
+            if (!bin_header_ok(w->tmp_path, w->written, &bw, &bh)) {
+                ESP_LOGE(TAG, "reject bad bin: %s (%u bytes, header %ux%u)",
+                         w->final_path, (unsigned)w->written, (unsigned)bw, (unsigned)bh);
+                remove(w->tmp_path);
+                free(w);
+                return ESP_ERR_INVALID_SIZE;
+            }
+        }
         remove(w->final_path);
         if (rename(w->tmp_path, w->final_path) != 0) {
             remove(w->tmp_path);

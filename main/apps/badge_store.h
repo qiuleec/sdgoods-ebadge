@@ -43,6 +43,11 @@ const char *badge_store_path(int idx);
 const char *badge_store_fs_path(int idx);
 const char *badge_store_name(int idx);
 bool        badge_store_is_gif(int idx);
+/* .bin 头/长度自校验没通过（历史截断文件）：轮播跳过它，网页上标红提示可删。 */
+bool        badge_store_is_bad(int idx);
+/* 可用（非 bad）张数，以及从 from 开始找到的下一个非 bad 下标（找不到返回 -1）。 */
+int         badge_store_good_count(void);
+int         badge_store_next_good(int from);
 
 /* 写入一个文件（name 只允许 [A-Za-z0-9._-]）。已存在则覆盖。 */
 esp_err_t badge_store_save(const char *name, const uint8_t *data, size_t len);

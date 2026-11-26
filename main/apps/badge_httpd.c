@@ -110,6 +110,8 @@ static const char k_html[] =
     ".item img{width:100%;height:100%;object-fit:cover;display:block}"
     ".item .gif{position:absolute;left:5px;top:5px;background:#000a;color:#e0b64a;font-size:10px;padding:1px 5px;border-radius:4px}"
     ".item .del{position:absolute;right:4px;top:4px;width:22px;height:22px;line-height:22px;text-align:center;border-radius:11px;background:#000b;color:#fff;font-size:14px}"
+    ".item.bad{outline:2px solid #d0453f;outline-offset:-2px}"
+    ".item .warn{position:absolute;left:0;right:0;bottom:0;background:#d0453fcc;color:#fff;font-size:10px;line-height:1.3;padding:3px 4px;text-align:center}"
     ".empty{color:#6a6a72;font-size:13px;padding:8px 0}"
     "select{background:#26262d;color:#f2f2f2;border:0;border-radius:8px;padding:9px 10px;font-size:14px}"
     ".hint{color:#7a7a82;font-size:12px;margin-top:8px;line-height:1.5}"
@@ -192,8 +194,14 @@ static const char k_html[] =
     "    var g=$(\"grid\");g.innerHTML=\"\";thumbQueue.length=0;thumbBusy=false;"
     "    $(\"empty\").style.display=j.files.length?\"none\":\"block\";"
     "    j.files.forEach(function(f){"
-    "      var d=document.createElement(\"div\");d.className=\"item\";"
-    "      if(f.raw){"
+    "      var d=document.createElement(\"div\");d.className=\"item\"+(f.bad?\" bad\":\"\");"
+    "      if(f.bad){"
+    "        /* 过不了自校验的 .bin（历史截断文件）：设备不会显示它，这里也不要去取"
+    "           （取回来也是半张图），直接画一个红色坏块，让用户点 × 删掉。 */"
+    "        var bad=document.createElement(\"div\");"
+    "        bad.style.cssText=\"width:100%;height:100%;background:#1a1010\";"
+    "        d.appendChild(bad);"
+    "      } else if(f.raw){"
     "        /* .bin 是设备原生位图（4 字节头 + RGB565），浏览器不能直接当图片显示。"
     "           但格式极简单，这里直接取字节在 canvas 上还原 —— 不占设备 CPU，"
     "           也不用在固件里塞 PNG 编码器。 */"
@@ -205,7 +213,8 @@ static const char k_html[] =
     "        var im=document.createElement(\"img\");im.src=\"/img?name=\"+encodeURIComponent(f.name);"
     "        d.appendChild(im);"
     "      }"
-    "      if(f.gif){var t=document.createElement(\"div\");t.className=\"gif\";t.textContent=\"GIF\";d.appendChild(t)}"
+    "      if(f.bad){var t=document.createElement(\"div\");t.className=\"warn\";t.textContent=\"文件损坏 请删除\";d.appendChild(t)}"
+    "      else if(f.gif){var t=document.createElement(\"div\");t.className=\"gif\";t.textContent=\"GIF\";d.appendChild(t)}"
     "      var x=document.createElement(\"div\");x.className=\"del\";x.textContent=\"×\";"
     "      x.onclick=function(){if(confirm(\"删除 \"+f.name+\" ?\")){"
     "        fetch(\"/delete?name=\"+encodeURIComponent(f.name),{method:\"POST\",cache:\"no-store\"})"
@@ -607,10 +616,13 @@ static esp_err_t h_list(httpd_req_t *req)
     snprintf(buf, sizeof(buf), "{\"interval\":%d,\"files\":[", badge_store_interval());
     esp_err_t err = httpd_resp_sendstr_chunk(req, buf);
     for (int i = 0; err == ESP_OK && i < n; i++) {
-        snprintf(buf, sizeof(buf), "%s{\"name\":\"%s\",\"gif\":%s,\"raw\":%s}",
+        /* "bad":true 表示这个文件过不了 .bin 自校验（历史截断文件），
+         * 设备会跳过不显示；网页上要标出来，让用户点 × 删掉。 */
+        snprintf(buf, sizeof(buf), "%s{\"name\":\"%s\",\"gif\":%s,\"raw\":%s,\"bad\":%s}",
                  (i == 0) ? "" : ",", badge_store_name(i),
                  badge_store_is_gif(i) ? "true" : "false",
-                 ext_is(badge_store_name(i), "bin") ? "true" : "false");
+                 ext_is(badge_store_name(i), "bin") ? "true" : "false",
+                 badge_store_is_bad(i) ? "true" : "false");
         err = httpd_resp_sendstr_chunk(req, buf);
     }
     if (err == ESP_OK) {
@@ -680,10 +692,19 @@ static esp_err_t h_upload(httpd_req_t *req)
     }
     free(buf);
 
+    /* writer_close 会再校验一遍 .bin（头声明的 w*h*2+4 必须真的落盘），
+     * 不合格的文件在那里就被删掉了。这里把两种失败分开报，方便定位：
+     * 传一半断掉 vs 内容本身不完整。 */
     const bool ok = (err == ESP_OK && got == want);
-    badge_store_writer_close(w, ok);
+    const esp_err_t cerr = badge_store_writer_close(w, ok);
     if (!ok) {
-        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "write failed");
+        char msg[64];
+        snprintf(msg, sizeof(msg), "write failed (%u/%u bytes)", (unsigned)got, (unsigned)want);
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, msg);
+        return ESP_FAIL;
+    }
+    if (cerr != ESP_OK) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "incomplete image data");
         return ESP_FAIL;
     }
     s_dirty = true;
