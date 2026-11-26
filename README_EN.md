@@ -1,405 +1,190 @@
 [![中文](https://img.shields.io/badge/lang-中文-red)](README.md) [![English](https://img.shields.io/badge/lang-English-blue)](README_EN.md)
 
-# SDGOODS Electronic Badge · SDGOODS-ESP32S3
+# E-Badge · EBADGE
 
-[![Build](https://github.com/SDGOODS/SDGOODS-ESP32S3/actions/workflows/build.yml/badge.svg)](https://github.com/SDGOODS/SDGOODS-ESP32S3/actions/workflows/build.yml)
-[![Platform layer: Apache-2.0](https://img.shields.io/badge/platform-Apache--2.0-blue.svg)](LICENSE)
-[![App layer: Apache-2.0](https://img.shields.io/badge/apps-Apache--2.0-blue.svg)](LICENSING.md)
+> The "electronic badge" app for the SDGOODS badge: **the device opens its own hotspot, you upload images from a phone browser, and the screen plays them as a slideshow**. No app to install, no cloud.
 
-> [!IMPORTANT]
-> This repository is the base project for second development on the **SDGOODS Electronic Badge** device.
-> Copyright and related rights belong to **Shenzhen Seed Innovation Network Co., Ltd. (SDGOODS)**.
-> The code is freely usable under this repository's license, but the **project name, product name, and SDGOODS marks are NOT covered by the code license** (see [TRADEMARK.md](TRADEMARK.md)).
-> Website [https://sdgoods.ai](https://sdgoods.ai) · Email `karl@sdgoods.ai`.
+[![Platform: Apache-2.0](https://img.shields.io/badge/platform-Apache--2.0-blue.svg)](LICENSE)
+[![Apps: Apache-2.0](https://img.shields.io/badge/apps-Apache--2.0-blue.svg)](LICENSING.md)
 
 ---
 
-## Project Goal
+## What it is
 
-> **Enable anyone — through the AI coding assistant they already use — to go from cloning this repo on GitHub → deriving their own app → developing it → publishing it to the SDGOODS Open Platform, all within 5 minutes, without first becoming an embedded expert.**
+The official e-badge relies on BLE pairing + a WeChat mini-program + the cloud, with a private transfer protocol. This app takes a simpler route: **the badge is the hotspot, the phone is the remote.** Join the badge's Wi-Fi, open a web page, pick images, and they show up on screen and cycle automatically.
 
-This repository is designed to be "**AI-readable, AI-editable, AI-publishable**":
-
-- **AI can read it**: `AGENTS.md` is the must-read spec before an AI touches the code; `docs/` contains complete layered-architecture, build, publishing, and SDK documentation; `sdgoods-ai/` is a one-command-installable AI development toolkit (Skills + Agent + local MCP server).
-- **AI can edit it**: the repo ships a hand-written UI framework and several samples (Flappy game / home launcher / scan & recognize demo pages) — both a showcase of what the board can do and ready-made templates for AI to modify.
-- **AI can ship it**: the bundled publishing pipeline closes the loop "develop → package → upload to the SDGOODS Open Platform" into one command / one MCP call.
-
-Just hand your requirement to your AI assistant in plain language; it will build the app following this repo's specs and help you publish it.
-
----
-
-## SDGOODS Electronic Badge (Hardware)
-
-An **ESP32-S3 + 360×360 round touch screen** wearable badge that can be worn as a name tag / pendant. On-board hardware:
-
-| Part | Model / Spec |
+| On the badge (image / GIF slideshow) | Tap the screen to see the device address / current IP |
 |---|---|
-| SoC | ESP32-S3-R8 (dual-core Xtensa LX7, **8MB Octal PSRAM** on-chip) |
-| Storage | **32MB Flash** (QSPI) |
-| Display | Round **360×360**, **ST77916** driver, QSPI, RGB565 |
-| Touch | **CST816** capacitive touch (I2C, gesture support) |
-| Motion | **QMI8658** 6-axis IMU (3-axis accelerometer + 3-axis gyroscope, I2C) |
-| Audio out | Class-D amplifier + speaker (I2S) |
-| Audio in | Digital microphone (I2S) |
-| Physical key | 1 power key (GPIO6) |
-| Battery | **500mAh** Li-ion + battery gauge / power management (GPIO7) |
-| Wireless | 2.4GHz **WiFi** + **Bluetooth 5 (BLE)**, supports 2-player Bluetooth battles |
-| Interface | USB (USB-Serial-JTAG, for flashing / debug / serial screenshots) |
+| ![On device](screenshot/app-poster.jpg) | ![Device IP](screenshot/app-ip.jpg) |
 
-**Appearance & wearing**: round body, **58mm** diameter, **9mm** thick; **magnet** on the back for metal surfaces; plus a **lanyard hole** and a **badge pin**.
+The phone page (open `http://192.168.4.1/`) has an upload zone at the top (tap or drag, multi-select), a "transfer mode" card in the middle where you can enter an SSID/password so the badge joins the same router, and an "already on the badge" grid at the bottom with thumbnails, delete buttons and a slideshow-interval dropdown.
 
-| Front · 1.85-inch round screen | Side · 9mm slim body (with lanyard hole) |
-|---|---|
-| ![Front 1.85-inch round screen](docs/hardware/device-front.png) | ![Side 9mm body](docs/hardware/device-side.png) |
-| **Dual-core · Bluetooth + WiFi** | **Internal structure (exploded view)** |
-| ![Screen: dual-core + Bluetooth + WiFi](docs/hardware/device-dualcore.png) | ![Exploded view](docs/hardware/device-exploded.png) |
-
-> Why these specs matter: the 360×360 **circle** clips the corners — all UI must fit inside the round-screen safe rectangle (the platform provides `SDG_UI_SAFE_X/Y/W/H` grid constants); 8MB PSRAM fits full LVGL frame buffers and fairly large image assets. The app layer must **not** copy pin constants from `components/sdgoods_board/include/board_pins.h`.
-
-### On-device preview (samples shipped in this repo: Home + Flappy bird, single-player)
-
-| Home | Flappy bird |
-|---|---|
-| ![Home](screenshot/home.jpg) | ![Flappy bird](screenshot/game-flappy.jpg) |
+Static images and **GIF animations** are supported: up to 32 files, 4 MB each (16 MB appdata in total).
 
 ---
 
-## What Is the SDGOODS Open Platform?
+## Usage
 
-The [SDGOODS Open Platform](https://sdgoods.ai) is the **app market / plaza** for this badge:
+### 1. Start the transfer service
 
-- **For developers**: upload your compiled app firmware (a single `.bin`), fill in name / description / category / screenshots, submit for **review**, and once approved it goes **live** — other users can find it and install it on their badges.
-- **For end users** (badge owners): browse apps, one-click download, and flash to their badge via Web Serial or platform tools; one badge supports **multiple app slots** with free switching.
-- **For AI / CI**: the platform provides an **MCP developer interface** (just a `sdg_` developer token), so your AI assistant can push finished firmware straight to the platform — no manual form filling.
-
-Key rules every developer must know:
-
-- **You only upload a "pure app image"**: the platform automatically prepends the official bootloader (bootloader / partition table), so your `.bin` carries **no flash addresses** and no factory partitions.
-- **Review**: submissions enter a review queue and go public once approved; any app should only ever have **one** record on the platform (re-publishing = delete the old record, then create the new one).
-- **Multi-app vs single-app**: the same `app.bin` can be listed as one app of the "multi-app mode" launcher, or flashed as a "single-app mode" standalone firmware — determined at runtime by the device, no dual builds needed (see `docs/SINGLE_APP_FIRMWARE.md`).
-
----
-
-## 🚀 From Zero to the Store: Four Steps
-
-Each of the four steps below offers two routes — **the results are identical; pick one and follow it**:
-
-- **👤 Non-developer**: no command line. You only need an AI coding assistant (WorkBuddy / Claude Code / Cursor — any one); tell it what you want in plain words and it does the work.
-- **💻 Developer**: comfortable with the terminal; just run the commands.
-
----
-
-> [!IMPORTANT]
-> **First step before any development: connect the "SDGOODS Electronic Badge" to your computer with a *data-capable* Type-C cable.**
-> Do this *before* writing any code or asking the AI to start — only with the device connected can the AI flash firmware, capture serial screenshots, and verify on real hardware for you.
-> Once connected, just follow the AI through the four steps below.
-
-## Step 1 · Set Up the Environment
-
-**👤 Non-developer**
-
-All you need: a computer (macOS / Windows / Linux), a **data-capable Type-C cable** (a plain charging cable may only supply power, not transfer data — pick one that can transfer files to a PC), and an AI coding assistant. Send this to the AI:
+Inside the app, **tap anywhere on the screen** (< 600 ms). A footer overlay appears:
 
 ```
-First clone this repository: https://github.com/SDGOODS/SDGOODS-ESP32S3
-Then follow docs/ENVIRONMENT.md inside it
-to check and set up the development environment on this computer.
-Install whatever is missing, tell me what you're doing at each step,
-then run an environment check and summarize the results.
+JOIN WIFI
+SDGOODS-BADGE-A1B2
+
+OPEN
+http://192.168.4.1/
 ```
 
-The AI will check and install Python, the ESP-IDF toolchain and USB drivers, then hand you an environment report. Just confirm any "allow" pop-ups along the way.
+The SSID is `SDGOODS-BADGE-` plus the last 4 hex digits of the MAC; the password is fixed at **`sdgoods8`**.
 
-**💻 Developer**
+### 2. Upload from the phone
+
+Join that hotspot and open `http://192.168.4.1/` in a browser. Tap "select images" (multi-select works, drag-and-drop too). The page lists uploaded files as thumbnails, with delete buttons and an interval dropdown (off / 3 / 5 / 10 / 30 / 60 s).
+
+### 3. Optionally join your own router
+
+The web page has a "join the same Wi-Fi" card: enter SSID and password and the badge joins your router while keeping its own hotspot (APSTA). Once it has an IP, the on-screen footer shows its LAN address, e.g. `DEVICE IP / http://192.168.0.132/`. After that, a phone on the same Wi-Fi can upload **without switching hotspots**. Credentials are stored in NVS and reconnect automatically on boot.
+
+### Gestures
+
+| Gesture | Effect |
+|---|---|
+| Tap (< 600 ms) | Toggle the transfer service; if it's already running, re-show the address overlay (auto-hides after 5 s) |
+| Swipe left / right (≥ 30 px) | Previous / next image (flips as soon as the threshold is crossed, not on release) |
+| Long press 1.2 s | Leave the app (returns to launcher in multi-app mode) |
+| Swipe down within the top 55 px | Handed to the platform control center (volume / brightness / battery / about / power) |
+| Power key (one short press) | If the address overlay is showing, just hide it; otherwise leave the app |
+
+---
+
+## HTTP API
+
+The device runs the stock `esp_http_server` on port 80:
+
+| Method & path | Purpose |
+|---|---|
+| `GET /` | The embedded page (~13 KB, all CSS/JS inline, no external requests) |
+| `GET /list` | `{"interval":5,"files":[{"name":"...","gif":false,"raw":true}]}` (`Cache-Control: no-store`) |
+| `POST /upload?name=<file>` | **Raw body** upload (not multipart); the device streams it to disk |
+| `POST /delete?name=<file>` | Delete; returns 404 when the file doesn't exist |
+| `POST /interval?sec=<n>` | Set the slideshow interval |
+| `GET /img?name=<file>` | Fetch a file back (used for thumbnails; `.bin` is decoded client-side from its 4-byte header) |
+| `GET/POST /wifi` | Read/write the router configuration |
+
+---
+
+## Why the screen stores `.bin`, not JPG/PNG
+
+Every `lv_img_set_src()` decodes the whole PNG **on the LVGL thread**. A 360×360 image measured **200 ms to 2 s** on the real device — page flips felt dead. So the web page converts non-GIF images to **LVGL native raw565** before uploading:
+
+- 4-byte header: `cf | w << 10 | h << 21`, with `cf = 4` (`LV_IMG_CF_TRUE_COLOR`)
+- Pixels: a 360×360 canvas, RGB565, written **in `lv_color_t` memory layout** (this project has `CONFIG_LV_COLOR_16_SWAP=y`, and green is 6 bits: `b0 = (g>>5)&7 | ((r>>3)&31)<<3`, `b1 = (b>>3)&31 | ((g>>2)&7)<<5`)
+- Non-square images are scaled to fit (contain) and centred with black padding — otherwise they hit LVGL's zoom transform path, which renders nothing (black screen) on this hardware
+- A 4×4 Bayer dither breaks up 16-bit banding
+
+After the change, flips went from 1–2 s to **18–233 ms** (mostly 60–190 ms), with zero decode on the device.
+
+GIFs are uploaded **as-is** (animation preserved, still limited to 16-bit colour). The GIF branch deliberately does not scale: on device, upscaling redraws 360×360 per frame and makes taps lag, so GIFs stay at their native size, centred.
+
+---
+
+## Hardware and toolchain
+
+| Item | Requirement |
+|---|---|
+| Device | SDGOODS electronic badge (ESP32-S3-R8, 8 MB PSRAM, 32 MB flash, 360×360 round LCD, CST816 touch) |
+| ESP-IDF | **v5.5.x** (verified on v5.5.4) |
+| Target | `esp32s3` |
+| Components | `esp_http_server`, `fatfs`, `esp_wifi`, `bt` |
+| Data directory | `/appdata/EBADGE/badge/` — the app id is taken from `esp_app_get_description()->project_name`, **never hard-coded** |
+| On-screen text | ASCII only (the subset fonts are 14/16 px; large Chinese text has missing glyphs) |
+
+---
+
+## Build and flash
+
+Set up the toolchain per [`docs/ENVIRONMENT.md`](docs/ENVIRONMENT.md) (Python ≥ 3.8, ESP-IDF 5.5.x), then:
 
 ```bash
-git clone https://github.com/SDGOODS/SDGOODS-ESP32S3
-cd SDGOODS-ESP32S3
-python3 tools/check_env.py     # checks Python / ESP-IDF / esptool; tells you what's missing
-bash sdgoods-ai/install.sh     # optional: install the AI toolkit so assistants auto-apply this repo's specs
+python tools/check_env.py            # environment self-check
+tools/build.sh                       # build (default build_pub)
+tools/build.sh -B build_ebadge       # build into another directory
+tools/build.sh flash                 # build + flash
+tools/pack_app.py -i build_ebadge/EBADGE.bin -o dist   # pack a store-ready app image
 ```
 
-Version requirements and manual installation: [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md).
+**Windows note:** `gen_app_info.py` is invoked by ninja as a bare `python3`, which the Microsoft Store stub often hijacks on Windows. Put a real Python first on PATH, or drop a `python3.cmd` shim into the build directory that forwards to the real interpreter and prepend that directory to PATH.
 
----
-
-## Step 2 · Generate Your First App
-
-**👤 Non-developer**
-
-**Run the minimal example first (recommended)** — send this to the AI:
-
-```
-First clone this repository: https://github.com/SDGOODS/SDGOODS-ESP32S3
-Then follow the README and AGENTS.md specs inside it.
-Use tools/new_app_project.py to generate a standalone app project named HelloApp,
-change the on-screen greeting to Hello SDGOODS!, build it, flash it to the connected
-SDGOODS Electronic Badge, and screenshot the device for me.
-```
-
-What you get is a **minimal app**: `Hello SDGOODS!` in the center of the round screen. On-device result:
-
-| First app · real device | Pull down from the top · control center (built into the template, zero code) |
-|---|---|
-| ![First app: Hello SDGOODS!](screenshot/first-app-hello.jpg) | ![Control center](screenshot/first-app-cc.jpg) |
-
-Seeing the left screen means you have completed the whole chain — **generate → build → flash → verify on hardware** (well under 10 minutes). The control center on the right ships with the platform template — Settings (volume / brightness / data / battery) and the About page all work out of the box; your app gets them for free.
-
-> ⭐ **The derived project is a "minimum-size firmware" by default**: Bluetooth / Wi-Fi and the Chinese font are removed automatically, the UI language is pinned to English, and the **control center** (right-hand screenshot) is kept.
-> For the full capability (Wi-Fi/BLE scanning + Chinese UI) add `--no-trim`. Measured on the same empty app: **1,680,768 B → 662,944 B (−60%)**.
-
-**💻 Developer**
+Flashing writes only the app partition:
 
 ```bash
-git clone https://github.com/SDGOODS/SDGOODS-ESP32S3
-cd SDGOODS-ESP32S3
-python3 tools/new_app_project.py HelloApp   # derive a standalone app project, created one level up at ../HELLOAPP/
-cd ../HELLOAPP                               # enter the new project (critical: build inside it, not in the repo)
-idf.py set-target esp32s3
-idf.py -B build build                        # build
+python -m esptool --chip esp32s3 -p <port> -b 115200 \
+  --before default_reset --after hard_reset write_flash \
+  0x0 platform/prebuilt/bootloader.bin \
+  0x8000 platform/prebuilt/partition-table.bin \
+  0x10000 build_ebadge/EBADGE.bin
 ```
 
-(No name needed either: `python3 tools/new_app_project.py` defaults to `HelloApp` / project name `HELLOAPP`.)
-
-The derived `HELLOAPP/` (sibling of this repo) is a **fully buildable, standalone project that boots straight into your app**: no home screen, no launcher, no demos — power on and you are in your UI.
-
-> ⭐ **The default output is a "minimum-size firmware"**: derivation automatically removes **Bluetooth (BLE)** and **Wi-Fi**
-> as well as the **Chinese font**, and pins the UI language to English — but **keeps the control center** (right-hand screenshot).
-> Measured on the same empty app:
->
-> | | Firmware size | 3 MB slot usage |
-> |---|---|---|
-> | `--no-trim` (full capability) | 1,680,768 B | 53% |
-> | **default (minimum size)** | **662,944 B** | **21%** |
->
-> That is roughly **994 KiB saved (−60%)**. Want the full capability back (Wi-Fi / BLE scanning + Chinese UI)? Use the escape hatch:
-> ```bash
-> python3 tools/new_app_project.py HelloApp --no-trim
-> ```
-
-> ★ This README covers product & workflow only. **An AI must read `AGENTS.md` before touching the code** — that's where the build commands, the two-layer boundary, the font pipeline, and several "break-the-bug" hard constraints live.
+> ⚠️ **Opening the serial port resets the device back to the home screen.** Any on-device automation (send a key → start hotspot → HTTP → screenshot) must happen in **one process, one serial connection**.
 
 ---
 
-## Your First App Can Already Do All This
-
-The minimal app generated by `new_app_project.py` comes from `app_template.c` in this repo — **not an empty shell**, but already wired to every standard platform capability:
-
-| Capability | What it means | Where you change it |
-|---|---|---|
-| **Boots straight into your app** | No home / launcher / demos; power on → your UI | `ui_<name>.c` |
-| **Round-screen safe area** | Built-in `SDG_UI_SAFE_X/Y/W/H` grid; widgets never get clipped by the round edge | Reference the constants in layout |
-| **Touch interaction** | Tap buttons, tap anywhere, swipe-left-to-go-back — all via proven platform primitives (no hand-written gesture detection) | `sdgoods_app_on_tap` / `sdgoods_app_on_gesture` |
-| **Top pull-down menu** | Pull down from the top for the Control Center: Settings (volume / brightness / data / battery) / About / Power or Exit | Provided automatically by the platform layer |
-| **Control center / About page** | Volume, brightness, device info (incl. firmware version) — zero code from you | Provided automatically by the platform layer |
-| **Platform sound effects** | Call `sdgoods_audio_sfx_flap()` to play a cue sound, safe with no side effects | In your event callbacks |
-| **Bilingual strings** | Write `SDG_T("中文", "English")`; text is picked by the current language. ⚠️ The **default derived project has no Chinese font and is pinned to English** — Chinese renders as tofu boxes; use `--no-trim` if you need a Chinese UI | All UI strings |
-| **One-key serial screenshot** | Connect to a computer and capture the current screen (for debugging and store screenshots) | `tools/screenshot_recv.py` |
-| **Per-frame loop** | `ui_<name>_poll()` runs every frame for animation / game logic | Your `poll` function |
-| **Lifecycle** | pause (frozen when the menu overlays) / resume / exit (cleanup) callbacks | The corresponding callbacks |
-| **Persistent storage** | Store data via the `appdata` partition (already reserved) | `APP_SDK.md` |
-
-> ⚠️ **The two rules about Chinese (tofu boxes)**:
-> · **The default derived project ships no Chinese font** (that is part of "minimum size") ⇒ keep UI strings **ASCII only**.
->   For a Chinese UI, derive again with `--no-trim` (`python3 tools/new_app_project.py <name> --no-trim`).
-> · In **this repo**, or in a `--no-trim` project, any **new Chinese text** requires re-running the font subset tool, otherwise those characters render as boxes (tofu):
-> ```bash
-> python3 tools/fetch_fonts.py   # first time only: download the OFL source fonts
-> python3 tools/gen_fonts.py
-> ```
-
----
-
-## Step 3 · Modify Your First App
-
-**👤 Non-developer**
-
-**Start your first modification with one line of text** — send this to the AI:
+## Layout
 
 ```
-Change "Hello SDGOODS!" on the HelloApp home screen to "Hello, World!",
-rebuild, flash to the device, and screenshot it for me.
-```
-
-The text on screen changes — that's the whole experience of modifying an app: **say what you want in plain words; the AI edits the code, builds, flashes, and shows you a screenshot**.
-
-> 💡 The default derived project ships **no Chinese font**, hence the English example. For a Chinese UI,
-> derive again with `--no-trim` (`python3 tools/new_app_project.py HelloApp --no-trim`) — it keeps the Chinese font.
-
-**Then turn it into the app you want** — still just send the requirement to the AI:
-
-```
-Please turn HelloApp into <your app, e.g. a countdown timer / step counter / mini game>.
-Requirements: <describe in plain words what it should do, what taps/gestures do, whether data is saved>.
-Use English UI strings. Build, flash to the device, and screenshot it for me.
-```
-
-The more specific the requirement, the more likely it is right the first time. The AI finds the right files (all UI lives in `main/apps/ui_<name>.c`), edits and rebuilds; add "**flash it and take a screenshot so I can see**" to every change and you'll watch the real device update on your screen.
-
-Curious about the generated code? Ask the AI "walk me through this app's code and teach me how to change it" — it will explain piece by piece.
-
-**💻 Developer**
-
-- UI and logic live in `main/apps/ui_<name>.c` of the derived project: `ui_<name>_start` builds the UI, `ui_<name>_poll` runs every frame, touch goes through the platform callbacks (`sdgoods_app_on_tap` / `sdgoods_app_on_gesture`).
-- Platform capability APIs (touch primitives / sound / bilingual strings / persistent storage): [docs/APP_SDK.md](docs/APP_SDK.md).
-- Build / flash / serial screenshot commands: [docs/BUILD.md](docs/BUILD.md).
-- ⚠️ Added new Chinese strings? Re-run the font subset tool above, or the new characters render as boxes.
-
----
-
-## Step 4 · Publish Your First App
-
-Once development is done and verified on hardware, you're ready to publish. Two official paths — **the results are identical; pick one**.
-
-**👤 Non-developer**
-
-**Let the AI publish for you (recommended)** — send this to the AI:
-
-```
-Please publish HelloApp to the SDGOODS Open Platform for me.
-I'll generate a developer token starting with sdg_ in the platform's developer
-settings and paste it to you; you take care of packaging the firmware, filling in
-the name / description / category, attaching screenshots, and submitting it for
-review. Report the result back to me when done.
-```
-
-The AI will first guide you to generate a `sdg_` developer token in the platform's developer settings (paste it to the AI once), then automatically package → upload → fill in name / description / screenshots → submit for review. Once approved, it's live.
-
-**Publish on the web yourself**: first tell the AI "package HelloApp into an uploadable app.bin for me", then open [sdgoods.ai](https://sdgoods.ai) → upload the packaged `dist/<name>_app.bin` → fill in name / description / category → upload screenshots (or click "Capture from device" to grab a real-device shot) → submit for review.
-
-**💻 Developer (MCP token push, ideal for AI / CI)**
-
-1. Generate a `sdg_` developer token in the developer settings of the SDGOODS Open Platform.
-2. Package the pure app image (the platform auto-prepends the bootloader):
-   ```bash
-   idf.py -B build build
-   python3 tools/pack_app.py -b build      # produces dist/<name>_app.bin
-   ```
-3. Save the developer token (once), then push with the token (your AI can also call the MCP server directly):
-   ```bash
-   # Save the token (or temporarily: export SDGOODS_DEV_TOKEN="sdg_your_token")
-   python3 tools/sdgoods_publish.py set-token "sdg_your_token"
-
-   python3 tools/sdgoods_publish.py mcp-upload \
-     --file dist/<name>_app.bin \
-     --name "HelloApp" --category tool \
-     --desc-zh "..." --desc-en "..." \
-     --shots shot1.jpg shot2.jpg shot3.jpg shot4.jpg
-   ```
-   The submission enters review and goes live once approved. When re-publishing, run `mcp-replace <old_id>` first to delete the old record, then upload.
-
-Other token-channel subcommands: `mcp-firmwares` (list your own submissions), `mcp-unpublish` (delist), `mcp-delete` (delete draft/rejected records), `mcp-download <id> --check-sha256 <local sha256>` (fetch the platform's flash manifest for an anti-brick check). See `python3 tools/sdgoods_publish.py --help` and [docs/PUBLISHING.md](docs/PUBLISHING.md).
-
-> The web's "Capture from device" first sends `?` to probe firmware capabilities (`SDGOODS-CAPS:SHOT`); **firmware without screenshot support gets a prompt to enable `CONFIG_SDGOODS_SCREENSHOT` in the BSP and reflash**, instead of blindly grabbing a color-scrambled image.
-
----
-
-## 🤖 How AI Should Read This Repo
-
-Besides `AGENTS.md` (the must-read spec), the repo ships an **AI development toolkit** [`sdgoods-ai/`](sdgoods-ai/README.md): 8 cross-platform Skills (env check / new app / build & flash / screenshot / fonts / config / crash & memory triage / publishing, supporting WorkBuddy / Claude Code / Cursor) + one domain Agent definition + a **local MCP server implementation** (pure standard library; closes the loop "AI develops → one-click upload to the open platform") + MCP config samples for each platform.
-
-- **Install and go**: `bash sdgoods-ai/install.sh` installs the Skills into WorkBuddy; the AI invokes them automatically whenever this device is involved.
-- **Safe by design**: the open platform itself is not open source; this repo contains only client-side config samples and protocol docs — **no server code and no secrets**.
-
----
-
-## 🧭 I want to do X → which file do I read?
-
-The docs are organized by **task**, not by directory. Find your task below, then follow that doc.
-(`AGENTS.md` carries **the same table** — keep both in sync.)
-
-| I want to… | Read first | Entry point / key file |
-|---|---|---|
-| Set up the environment, first build & flash | [`docs/ENVIRONMENT.md`](docs/ENVIRONMENT.md) → [`docs/BUILD.md`](docs/BUILD.md) | `python3 tools/check_env.py` → `tools/build.sh` |
-| **Build my own app from scratch** (most common) | [`AGENTS.md`](AGENTS.md) §3b + skill `sdgoods-new-app` | `python3 tools/new_app_project.py HelloApp` (minimum size by default; add `--no-trim` for Wi-Fi/BLE/Chinese UI) |
-| Understand the layering, runtime and hook mechanism | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | `components/sdgoods_board/` ⇄ `main/` |
-| Write app UI (safe area / gestures / text / lifecycle) | [`docs/APP_SDK.md`](docs/APP_SDK.md) + `include/sdgoods_ui.h` | `main/apps/ui_<name>.c` |
-| **Change the pull-down menu / Control Center** (volume, brightness, screenshot, about) | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) §3.5 + [`docs/APP_SDK.md`](docs/APP_SDK.md) §3.2 | `components/sdgoods_launcher/src/sdgoods_cc.c` (`include/sdgoods_cc.h`) |
-| Add/change Chinese text (otherwise you get tofu boxes) | [`AGENTS.md`](AGENTS.md) §4 + skill `sdgoods-fonts` | `python3 tools/gen_fonts.py --check` |
-| Verify on the real device / take screenshots | [`AGENTS.md`](AGENTS.md) §7 + skill `sdgoods-screenshot` | `python3 tools/screenshot_recv.py -p <port> -t` |
-| Persist data (survives power loss) | [`docs/APP_SDK.md`](docs/APP_SDK.md) | `/appdata/<app_id>/` |
-| Publish to the open platform | [`docs/PUBLISHING.md`](docs/PUBLISHING.md) + [`docs/MCP_CONTRACT.md`](docs/MCP_CONTRACT.md) | `tools/pack_app.py` → `sdgoods_publish.py mcp-upload` |
-| Crash / garbled screen / jank / memory issues | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) + skill `sdgoods-crash-triage` | serial log + screenshot |
-| Different board / pin changes | — | `components/sdgoods_board/include/board_pins.h` |
-| Turn this repo into my own branded firmware | [`docs/STANDALONE_PROJECT.md`](docs/STANDALONE_PROJECT.md) | `tools/new_standalone_project.py` |
-| Multi-app slots / slot & cover layout | [`docs/MULTI_APP_DYNAMIC_SLOTS.md`](docs/MULTI_APP_DYNAMIC_SLOTS.md) | — |
-| Licensing scope / may I use the trademark | [`LICENSING.md`](LICENSING.md) / [`TRADEMARK.md`](TRADEMARK.md) | — |
-
-> **Two boundaries**: ① `components/sdgoods_board/` (BSP) and `components/sdgoods_launcher/` (launcher + Control Center) are **platform contracts** — don't modify them as a third party;
-> ② 99% of second development happens in `main/apps/` — before you touch anything, ask "is this app-layer or platform-layer work?"
-
----
-
-## Project Structure
-
-```
-components/sdgoods_board/   # Platform layer (Apache-2.0, commercial use OK): drivers/LVGL/touch/audio/shell/fonts
-  └── include/board_pins.h  # Pin definitions (change here for a different board)
-components/sdgoods_launcher/  # Platform layer: multi-app launcher + Control Center (pull-down menu; API in include/sdgoods_cc.h)
-main/apps/                  # App layer (Apache-2.0 — where most second development happens)
-  ├── apps_registry.c       # App registry (what the home screen shows, who gets polled)
-  ├── app_template.c        # New-app template (copied by new_app_project.py)
-  ├── ui_home.c             # Home screen (single-app first screen)
-  ├── ui_scan_page.c  ui_rec_page.c  ui_other_page.c   # Sample pages
-  └── ui_flappy.c           # Flappy bird (game demo)
-tools/                      # Scaffolding & debug scripts (Apache-2.0)
-  ├── new_app_project.py    # Derive a standalone app project from scratch (boots straight in, listed independently)
-  ├── check_env.py          # Dev environment check (always the AI's first step)
-  ├── gen_fonts.py          # Regenerate the Chinese subset fonts
-  ├── screenshot_recv.py    # PC-side serial screenshot receiver
-  ├── pack_app.py           # Package a pure app image (for publishing)
-  └── sdgoods_publish.py    # CLI / MCP firmware submission to the open platform
-platform/                   # ★ Platform-managed layer: do not modify, do not commit changes
-  ├── partitions.csv        # Multi-app partition table (overwritten by the official one at install time)
-  └── prebuilt/             # Prebuilt bootloader for local debugging
-docs/                       # BUILD / ARCHITECTURE / ENVIRONMENT / PUBLISHING / APP_SDK ...
-AGENTS.md                   # ★ Must-read entry for AI coding assistants
-LICENSING.md  TRADEMARK.md  NOTICE  LICENSE
+main/apps/
+├── ui_badge.c        # ★ UI: full-screen image/GIF, gesture state machine, address overlay
+├── badge_httpd.c     # ★ hotspot + esp_http_server + embedded page (with the transcoding JS)
+├── badge_store.c     # ★ media store: FATFS streaming writes, monotonic NVS sequence, LVGL FS driver
+├── apps_registry.c   # app registration + power-key "one level back" hook
+└── app_template.c    # template for new apps
+components/                 # platform layer (drivers/LVGL/touch/audio/shell/fonts — don't modify)
+components/sdgoods_launcher/# platform layer (launcher + control center — don't modify)
+platform/                   # ★ platform-managed: partition table and prebuilt bootloader
+tools/                      # check_env / build / screenshot_recv / pack_app ...
 ```
 
 ---
 
-## Documentation Index
+## Implementation notes
 
-| Doc | Content |
-|---|---|
-| [`AGENTS.md`](AGENTS.md) | ★ Build commands, two-layer boundary, hard constraints, pre-commit checklist for AI |
-| [`docs/ENVIRONMENT.md`](docs/ENVIRONMENT.md) | Dev environment requirements & setup (Python / ESP-IDF / esptool) |
-| [`docs/BUILD.md`](docs/BUILD.md) | Build / flash / package & distribute |
-| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Layered design, hooks, multiplayer sync, debug pipeline |
-| [`docs/APP_SDK.md`](docs/APP_SDK.md) | App-side SDK and multi/single-app mode detection |
-| [`docs/SINGLE_APP_FIRMWARE.md`](docs/SINGLE_APP_FIRMWARE.md) | Run your app as the host firmware (single-app mode) |
-| [`docs/STANDALONE_PROJECT.md`](docs/STANDALONE_PROJECT.md) | Full standalone-project refactor (manual trim, no derive) |
-| [`docs/MULTI_APP_DYNAMIC_SLOTS.md`](docs/MULTI_APP_DYNAMIC_SLOTS.md) | Multi-app slots, slot addresses & cover-block layout |
-| [`docs/PUBLISHING.md`](docs/PUBLISHING.md) | Submitting firmware to the open platform (web / CLI / MCP) |
-| [`docs/MCP_CONTRACT.md`](docs/MCP_CONTRACT.md) | MCP / publishing field contract (local stdio server vs platform-hosted MCP) |
-| [`LICENSING.md`](LICENSING.md) | Licensing scope / commercial licensing / FAQ |
-| [`TRADEMARK.md`](TRADEMARK.md) | SDGOODS marks & trademark rules |
-| [`NOTICE`](NOTICE) | Third-party components & attribution |
+- **Self-registered LVGL file driver**: `sdkconfig` has `LV_USE_FS_FATFS/STDIO/POSIX` all off, and changing sdkconfig would drag in platform config. So `badge_store.c` registers a driver on the letter `S` at runtime (`lv_fs_drv_register`), letting LVGL open `S:/appdata/...` directly. **`cache_size` must be 512, not 0**: LVGL's gifdec reads byte-by-byte via `lv_fs_read`; without caching every byte goes through VFS+FATFS and frames take 80 ms.
+- **Monotonic NVS sequence**: the filename prefix is not boot uptime in seconds (it resets on reboot, so new images sort before old ones) but an NVS counter, advanced at boot to "highest existing prefix + 1".
+- **Show the new image immediately**: `ui_badge_poll()` compares against `s_known_count` — the count that was last *drawn*. Comparing rescan-before/after doesn't work because `badge_store_writer_close()` already rescans internally.
+- **Don't block the UI when starting the hotspot**: `badge_httpd_start()` takes 1.0–1.4 s synchronously, so it runs in its own FreeRTOS task and posts back with `sdgoods_lvgl_post()`. Otherwise the symptom is "taps only work the first time, and take 1–2 s".
+- **Throughput**: a fixed AP channel fights the STA radio and measured 8–14 KB/s. With `wc.ap.channel = 0` (follow the STA) plus `esp_wifi_set_ps(WIFI_PS_NONE)`, a 259 KB upload went from 18.5 s to 3.56 s (~71 KB/s).
+- **Gestures**: LVGL event callbacks proved unreliable with fast real-finger swipes (only 1–3 samples, and the event path varies with speed), so `ui_badge_poll()` polls `sdgoods_touch_get_state()` / `sdgoods_touch_get_point()` and tracks down → move → up itself. Anything starting within the top 55 px is discarded so the control center keeps working.
+- **No caching**: `GET /list` and `GET /img` both send `Cache-Control: no-store`; otherwise the page keeps showing a stale list after a delete, which looks like "it won't delete".
 
 ---
 
-## License (Summary)
+## Relationship to upstream
 
-This project (platform layer and app layer) is released under **Apache-2.0**: free for commercial and non-commercial use, closed-source derivatives allowed, modification and redistribution allowed. The license covers the code only — **not the trademarks** (see [TRADEMARK.md](TRADEMARK.md)).
+Derived from [SDGOODS/SDGOODS-ESP32S3](https://github.com/SDGOODS/SDGOODS-ESP32S3) (v1.0.49, commit `dae4676`) with `tools/new_app_project.py --no-trim` as a **single-app firmware**: it boots straight into the badge app, with no home screen, demos or launcher. Wi-Fi/BLE and the Chinese fonts are kept (the hotspot needs them). The platform layer (`components/`, `platform/`) is untouched; all changes live under `main/`.
 
-| Part | License | Commercial use |
-|---|---|---|
-| `components/sdgoods_board/` (platform layer) | Apache-2.0 | ✅ Free |
-| `main/` (app layer) | Apache-2.0 | ✅ Free |
-| `tools/` (scripts) | Apache-2.0 | ✅ Free |
-| `main/patches/` (LVGL patches) | MIT | ✅ Free (upstream LVGL license) |
-| `components/sdgoods_board/fonts/` (subset fonts) | SIL OFL 1.1 | ✅ Free (upstream font license) |
+What was added or changed:
+
+- New `main/apps/ui_badge.c/.h`, `badge_httpd.c/.h`, `badge_store.c/.h`
+- `main/CMakeLists.txt`: adds the three files to SRCS and `esp_http_server` / `fatfs` to REQUIRES
+- `main/apps/apps_registry.c` registers E-Badge as the only app and **re-adds the power-key "one level back" hook** (`sdgoods_set_power_short_handler`) — derived projects don't get it by default, and without it one press of the power key exits the app *and* blanks the screen
+- `ui_badge_close()` goes through `sdgoods_multi_app_exit_to_launcher()` in multi-app mode instead of spinning in place
 
 ---
 
-## Contact
+## License and trademark
 
-- **Website / Open Platform**: [https://sdgoods.ai](https://sdgoods.ai)
-- **Email**: `karl@sdgoods.ai` — commercial licensing, bug reports, partnerships
+Platform and app layers are released under **Apache-2.0**: free for commercial and non-commercial use, modification and closed-source redistribution (see [LICENSE](LICENSE), [LICENSING.md](LICENSING.md)).
+
+> [!IMPORTANT]
+> The code license **does not cover trademarks**. The names and marks SDGOODS, 谷仓 and 谷仓次元屏 are not licensed (see [TRADEMARK.md](TRADEMARK.md)).
+
+Third-party components and fonts are attributed in [NOTICE](NOTICE).
 
 ---
 
 ## Acknowledgements
 
 - [LVGL](https://lvgl.io/) · [ESP-IDF](https://github.com/espressif/esp-idf) · [Noto Sans SC](https://github.com/notofonts/noto-cjk) · [Source Han Sans](https://github.com/adobe-fonts/source-han-sans) · [gifdec](https://github.com/lecram/gifdec)
+- Upstream base project: [SDGOODS/SDGOODS-ESP32S3](https://github.com/SDGOODS/SDGOODS-ESP32S3) (© SDGOODS)
