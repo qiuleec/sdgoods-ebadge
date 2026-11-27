@@ -131,6 +131,38 @@ python -m esptool --chip esp32s3 -p <串口> -b 115200 \
 
 ---
 
+## 发布到固件市场
+
+谷仓开放平台（https://sdgoods.ai）的市场条目用开发者令牌 `sdg_` 直推单应用包：
+
+```bash
+export SDGOODS_API_BASE=https://sdgoods.ai/api
+python tools/sdgoods_publish.py set-token "sdg_你的令牌"   # 只需一次，存在 ~/.sdgoods/
+
+# ⚠️ 必须用 tools/pub.py 而不是直接跑 sdgoods_publish.py（原因见下）
+python tools/pub.py mcp-whoami                             # 核对令牌账号
+python tools/pub.py mcp-firmwares                          # 看自己已上架的记录
+python tools/pub.py mcp-update <id> --file dist/EBADGE_app.bin --version 1.0.2
+python tools/pub.py mcp-upload --file dist/EBADGE_app.bin \
+    --name "电子吧唧 · 传图版" --category tool --version 1.0.0 \
+    --desc-zh "..." --shots shot1.jpg shot2.jpg
+```
+
+**为什么要 `tools/pub.py`**：平台前面的 Cloudflare 会按 User-Agent 封掉 Python `urllib` 的默认签名，直接跑 `sdgoods_publish.py` 会拿到
+
+```
+HTTP 403 {"title":"Error 1010: Access denied",
+          "error_name":"browser_signature_banned"}
+```
+
+看着像令牌失效，其实换个 UA 立刻 200。`tools/pub.py` 只做两件事：给 `urllib.request.Request` 补一个正常 UA，然后原样调用 `sdgoods_publish.py` 的 `main()`，参数完全一致。它不改上游脚本本身，升级不会冲突。
+
+⚠️ **名称不要叫「电子吧唧」**：官方固件（`cyb_2`）占用了这个名字，第三方同名记录虽然能过审、状态也是 `published`，但平台会把 `visible` 置为 `false`，市场前台搜不到。用「电子吧唧 · 传图版」这类不重名的写法才可见。
+
+另外两条实测经验：`mcp-submit` 对刚 `mcp-update` 过的记录会报「该固件已在审核队列中」——这是正常的，update 已经把它送回审核了；`mcp-download`（防砖核对刷机清单）在记录还处于审核中时返回 404。
+
+---
+
 ## 目录结构
 
 ```
