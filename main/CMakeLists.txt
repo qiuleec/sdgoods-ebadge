@@ -22,6 +22,10 @@ idf_component_register(
         "apps/ui_badge.c"
         "apps/badge_store.c"
         "apps/badge_httpd.c"
+        # badge_anim：GIF 上传后预渲染成 .banim（360x360 RGB565 连续帧），播放零解码。
+        # 放在设备端做而不是手机端，是因为 gifdec 已在固件里（LV_USE_GIF），
+        # 而 iOS/部分浏览器没有 ImageDecoder，手机侧逐帧解码不可靠。
+        "apps/badge_anim.c"
 
     INCLUDE_DIRS
         "apps"                  # 让 #include "ui_xxx.h" 直接可用

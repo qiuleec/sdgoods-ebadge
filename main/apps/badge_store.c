@@ -40,6 +40,7 @@
 #include "lvgl.h"
 #include "nvs.h"
 
+#include "badge_anim.h"          /* badge_anim_header_ok：.banim 自校验 */
 #include "sdgoods_app_sdk.h"   /* sdgoods_appdata_begin */
 
 static const char *TAG = "badge_store";
@@ -70,7 +71,8 @@ typedef struct {
     char name[BADGE_NAME_MAX];    /* 裸文件名（含扩展名） */
     char path[176];               /* LVGL 路径 S:/appdata/.../badge/xxx.png */
     char fspath[176];             /* 裸路径 /appdata/.../badge/xxx.png（fopen 用） */
-    bool gif;
+    bool gif;                     /* 老式在线解码 GIF（正常情况下上传后会被转成 .banim） */
+    bool anim;                    /* .banim：预渲染动图，播放时零解码 */
     bool bad;                     /* .bin 头/长度不合格（历史截断文件）：轮播跳过，网页标红可删 */
 } badge_file_t;
 
@@ -303,7 +305,7 @@ static bool is_supported(const char *name)
      *          设备端 lv_img_set_src 直接按行读文件 —— 翻页从 1.2 秒降到 ~1ms。
      * .jpg/.jpeg 仍然不收：CONFIG_LV_USE_SJPG 未开且 lv_sjpg 只认 .sjpg 分片格式，
      * 曾经收过，用户传 .jpeg 后界面全黑（对象在、解不出像素）。 */
-    return has_ext(name, "bin") || has_ext(name, "png") || has_ext(name, "gif");
+    return has_ext(name, "bin") || has_ext(name, "png") || has_ext(name, "gif") || has_ext(name, "banim");
 }
 
 /* ===========================================================================
@@ -342,6 +344,7 @@ int badge_store_rescan(void)
         snprintf(f->path, sizeof(f->path), "%c:%.95s/%.39s", FS_LETTER, s_dir, e->d_name);
         snprintf(f->fspath, sizeof(f->fspath), "%.95s/%.39s", s_dir, e->d_name);
         f->gif = has_ext(e->d_name, "gif");
+        f->anim = has_ext(e->d_name, "banim");
         /* .bin 必须自校验：真机上出现过「头写 360x360、实际只存了 4096 字节」的
          * 截断文件，LVGL 读不满像素就整屏白底 "No data"。坏文件留在目录里
          * （让用户在网页上能看到并删掉），但轮播要跳过它。 */
@@ -351,6 +354,13 @@ int badge_store_rescan(void)
             if (!bin_header_ok(f->fspath, (size_t)st.st_size, &bw, &bh)) {
                 f->bad = true;
                 ESP_LOGW(TAG, "bad bin (truncated/bad header): %s (%u bytes)",
+                         e->d_name, (unsigned)st.st_size);
+            }
+        } else if (f->anim) {
+            uint16_t aw = 0, ah = 0, af = 0;
+            if (!badge_anim_header_ok(f->fspath, (size_t)st.st_size, &aw, &ah, &af)) {
+                f->bad = true;
+                ESP_LOGW(TAG, "bad banim (truncated/bad header): %s (%u bytes)",
                          e->d_name, (unsigned)st.st_size);
             }
         }
@@ -387,6 +397,11 @@ const char *badge_store_fs_path(int idx)
     return (idx >= 0 && idx < s_count) ? s_files[idx].fspath : NULL;
 }
 
+const char *badge_store_dir(void)
+{
+    return s_ready ? s_dir : NULL;
+}
+
 const char *badge_store_name(int idx)
 {
     return (idx >= 0 && idx < s_count) ? s_files[idx].name : NULL;
@@ -395,6 +410,11 @@ const char *badge_store_name(int idx)
 bool badge_store_is_gif(int idx)
 {
     return (idx >= 0 && idx < s_count) ? s_files[idx].gif : false;
+}
+
+bool badge_store_is_anim(int idx)
+{
+    return (idx >= 0 && idx < s_count) ? s_files[idx].anim : false;
 }
 
 bool badge_store_is_bad(int idx)

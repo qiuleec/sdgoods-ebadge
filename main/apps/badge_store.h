@@ -42,7 +42,11 @@ const char *badge_store_path(int idx);
 /* 裸文件系统路径 "/appdata/<app_id>/badge/<file>"（给 fopen 用；上面那个是给 LVGL 的 "S:/..."）。 */
 const char *badge_store_fs_path(int idx);
 const char *badge_store_name(int idx);
+/* 本 app 的媒体目录（裸路径 /appdata/<app_id>/badge，无尾斜杠）。转换动图时要拼输出路径。 */
+const char *badge_store_dir(void);
 bool        badge_store_is_gif(int idx);
+/* .banim：上传时把 GIF 预渲染成 360x360 RGB565 连续帧，播放零解码（见 badge_anim.h）。 */
+bool        badge_store_is_anim(int idx);
 /* .bin 头/长度自校验没通过（历史截断文件）：轮播跳过它，网页上标红提示可删。 */
 bool        badge_store_is_bad(int idx);
 /* 可用（非 bad）张数，以及从 from 开始找到的下一个非 bad 下标（找不到返回 -1）。 */

@@ -45,6 +45,7 @@
 
 #include "sdgoods_board.h"    /* 平台层：屏 / 外壳 / 触摸缓存（sdgoods_touch_get_*） */
 #include "sdgoods_cc.h"       /* sdgoods_cc_is_open：控制中心浮层开着时本应用不判手势 */
+#include "badge_anim.h"     /* 动图：上传时预渲染成 .banim，播放零解码 */
 #include "badge_httpd.h"
 #include "badge_store.h"
 
@@ -55,7 +56,10 @@ static const char *TAG = "ui_badge";
 
 static lv_obj_t *s_scr;
 static lv_obj_t *s_img;      /* 静态图片 */
-static lv_obj_t *s_gif;      /* GIF 播放器（与 s_img 二选一） */
+static lv_obj_t *s_gif;      /* 老式在线解码 GIF（兜底：转换失败时才用） */
+static badge_anim_t *s_anim;  /* 预渲染动图播放器（.banim，零解码） */
+static uint32_t s_anim_frame;
+static uint32_t s_anim_last_ms;
 static lv_obj_t *s_hint;     /* 没图时的提示 */
 static lv_obj_t *s_apinfo;   /* 热点开着时显示的 SSID / 网址 */
 static uint32_t   s_apinfo_shown_at; /* 热点提示条开始显示的时刻（0 = 未计时） */
@@ -181,6 +185,15 @@ static void update_hint(void)
         s_apinfo_dismissed = false;   /* 关热点后清位，下次开再弹 */
     }
 
+    /* 正在把 GIF 转成 .banim：屏幕上明确告诉用户，别让它看着像卡死
+     * （转换要写 2.6MB 到 FAT，写 flash 期间 cache 关闭，画面会冻住约 2 秒）。 */
+    if (badge_anim_busy()) {
+        lv_obj_clear_flag(s_hint, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_foreground(s_hint);
+        lv_label_set_text(s_hint, "CONVERTING\nANIMATION...\n\nPLEASE WAIT");
+        return;
+    }
+
     /* 只有「有能显示的图」时才藏提示；全是坏文件（历史截断）要显式告诉用户
      * 去网页上删掉，否则屏幕上是一片黑/白，没人知道该干什么。 */
     if (badge_store_good_count() > 0) {
@@ -227,6 +240,23 @@ static void update_hint(void)
 
 static void stop_media(void)
 {
+    if (s_anim) {
+        badge_anim_close(s_anim);     /* 只减引用：3.9MB 留在缓存里，轮播回来免重读 */
+        s_anim = NULL;
+    }
+    if (s_gif) {
+        lv_obj_del(s_gif);
+        s_gif = NULL;
+    }
+    if (s_img) {
+        lv_obj_del(s_img);
+        s_img = NULL;
+    }
+}
+
+/* 只清屏上的对象，**不动** s_anim 的缓冲（轮播回来要复用，见下面 show_current） */
+static void detach_media(void)
+{
     if (s_gif) {
         lv_obj_del(s_gif);
         s_gif = NULL;
@@ -239,7 +269,7 @@ static void stop_media(void)
 
 static void show_current(void)
 {
-    stop_media();
+    detach_media();
 
     const int n = badge_store_count();
     if (n <= 0) {
@@ -260,6 +290,36 @@ static void show_current(void)
 
     const char *path = badge_store_path(s_index);
     if (!path) {
+        return;
+    }
+
+    /* 预渲染动图（.banim）：帧已经在文件里是 360x360 RGB565，播放只是换 src 指针。
+     * 真机对比：lv_gif 逐帧解码 397ms/帧（UI 线程占满、手势与轮播全停），
+     * 这条路每帧只有一次整屏重绘（~15ms），而且尺寸在上传时就规整成 360x360。 */
+    if (badge_store_is_anim(s_index)) {
+        /* badge_anim_open 内部带缓存：同一张再次打开不读盘（3.9MB 读一次 0.8 秒），
+         * 换一张时才真正从 FAT 载入。 */
+        if (s_anim) {
+            badge_anim_close(s_anim);
+            s_anim = NULL;
+        }
+        s_anim = badge_anim_open(badge_store_fs_path(s_index));
+        if (s_anim && badge_anim_frames(s_anim) > 0) {
+            s_img = lv_img_create(s_scr);
+            lv_img_set_src(s_img, badge_anim_frame(s_anim, 0));
+            lv_obj_center(s_img);
+            s_anim_frame = 0;
+            s_anim_last_ms = lv_tick_get();
+        } else {
+            badge_anim_close(s_anim);
+            s_anim = NULL;
+        }
+        if (s_apinfo) {
+            lv_obj_move_foreground(s_apinfo);
+        }
+        ESP_LOGI(TAG, "show %d/%d: %s (anim %d frame(s), %u ms)", s_index + 1, n,
+                 badge_store_name(s_index), s_anim ? badge_anim_frames(s_anim) : 0,
+                 s_anim ? (unsigned)badge_anim_delay_ms(s_anim) : 0u);
         return;
     }
 
@@ -310,6 +370,55 @@ static void show_current(void)
     }
 
     ESP_LOGI(TAG, "show %d/%d: %s", s_index + 1, n, badge_store_name(s_index));
+}
+
+/* 没有动图在屏上时，把库里的动图**后台**预热进 PSRAM。
+ * 一份 .banim 读盘 0.83 秒 —— 等轮播切到它才读，就是一次肉眼可见的卡顿；
+ * 趁现在显示的是静态图，先读完。缓存只有一格，所以只在没动图显示时做。 */
+static void preload_idle_anim(void)
+{
+    if (s_anim || !badge_store_ready()) {
+        return;
+    }
+    for (int i = 0; i < badge_store_count(); i++) {
+        if (badge_store_is_anim(i) && !badge_store_is_bad(i)) {
+            const char *fp = badge_store_fs_path(i);
+            if (fp && !badge_anim_is_cached(fp)) {
+                (void)badge_anim_preload(fp);
+            }
+            return;                 /* 缓存一格：只预热第一张 */
+        }
+    }
+}
+
+/* 还有没有人没转完：目录里任何一张 .gif 都应该变成 .banim。
+ * 为什么要在每帧兜这一下：用户库里已有的 GIF 是旧固件传的，只靠 /upload 钩子转不掉；
+ * 另外转换偶尔会失败（内存不够），留着重试的机会比留一张卡顿的 GIF 好。 */
+static void queue_pending_gifs(void)
+{
+    if (badge_anim_busy() || !badge_store_ready()) {
+        return;
+    }
+    for (int i = 0; i < badge_store_count(); i++) {
+        if (!badge_store_is_gif(i) || badge_store_is_bad(i)) {
+            continue;
+        }
+        const char *fn = badge_store_name(i);
+        if (!fn) {
+            return;
+        }
+        char out_name[BADGE_NAME_MAX];
+        snprintf(out_name, sizeof(out_name), "%s", fn);
+        char *dot = strrchr(out_name, '.');
+        if (dot) {
+            *dot = 0;
+        }
+        strlcat(out_name, BADGE_ANIM_EXT, sizeof(out_name));
+        if (badge_anim_queue_gif(badge_store_fs_path(i), badge_store_path(i), out_name)) {
+            ESP_LOGI(TAG, "queued gif conversion: %s", fn);
+            return;             /* 一次只转一个（转换任务自己串行） */
+        }
+    }
 }
 
 /* ===========================================================================
@@ -538,6 +647,7 @@ static void on_menu_exit(void)
 {
     badge_httpd_stop();          /* 退出应用一定关热点：省电，也不长期占射频 */
     stop_media();
+    badge_anim_cache_clear();    /* 退出应用就把 3.9MB 动图缓存还给 PSRAM */
     if (s_scr) {
         lv_obj_del(s_scr);
         s_scr = NULL;
@@ -651,6 +761,25 @@ void ui_badge_poll(void)
      * ⚠️ 判据必须用 s_known_count（上一次**画出来**的数量），不能用「rescan 前后」——
      *    badge_store_writer_close() 里已经 rescan 过一次，上传成功时这里 before 就已经是新值，
      *    "after != before" 恒为假 ⇒ 界面停在提示页不刷新（真机踩过：上传成功但屏上没图）。 */
+    /* 后台把 GIF 转成 .banim 完成后要重新扫目录（原 .gif 会被删掉）。 */
+    if (badge_anim_take_dirty()) {
+        badge_store_rescan();
+        const int after = badge_store_count();
+        ESP_LOGI(TAG, "anim converted: shown=%d now=%d", s_known_count, after);
+        if (after <= 0) {
+            s_index = 0;
+        } else {
+            /* 转到当前这张动图时，转换会把它从 .gif 换成 .banim（序号不变，排位不变），
+             * 停在原地重画即可；否则会被跳到别的位置。 */
+            if (s_index >= after) {
+                s_index = after - 1;
+            }
+        }
+        show_current();
+        s_known_count = after;
+        s_last_switch_us = esp_timer_get_time();
+    }
+
     if (badge_httpd_take_dirty()) {
         badge_store_rescan();
         const int after = badge_store_count();
@@ -676,10 +805,29 @@ void ui_badge_poll(void)
         s_apinfo_dismissed = true;
     }
 
-    /* 自动轮播（GIF 自己会动，不参与轮播间隔） */
+    queue_pending_gifs();
+    preload_idle_anim();
+
+    /* 动图翻帧：只换 lv_img 的 src 指针（像素早就在 PSRAM 里），解码为零。
+     * 时间基准用 lv_tick（LVGL 自己的节拍），每帧只多一次整屏重绘。 */
+    if (s_anim) {
+        const uint16_t delay = badge_anim_delay_ms(s_anim);
+        if (lv_tick_elaps(s_anim_last_ms) >= delay) {
+            s_anim_last_ms = lv_tick_get();
+            s_anim_frame++;
+            if (s_anim_frame >= (uint32_t)badge_anim_frames(s_anim)) {
+                s_anim_frame = 0;          /* 循环播放：常驻显示不该停在最后一帧 */
+            }
+            lv_img_set_src(s_img, badge_anim_frame(s_anim, (int)s_anim_frame));
+        }
+    }
+
+    /* 自动轮播：动图**也参与**轮播（用户反馈「不会自动连播其它图片了」——
+     * 原来的判据把 GIF 整个排除在外，看起来就像轮播坏了）。播完自己的整轮后被切走，
+     * 下次转回来重新从第 0 帧播放。 */
     const int n = badge_store_count();
     const int iv = badge_store_interval();
-    if (n > 1 && iv > 0 && !badge_store_is_gif(s_index)) {
+    if (n > 1 && iv > 0) {
         if (esp_timer_get_time() - s_last_switch_us >= (int64_t)iv * 1000000) {
             next_image();
         }

@@ -51,6 +51,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+#include "badge_anim.h"     /* GIF 上传后转成 .banim：设备端不做在线解码 */
 #include "badge_store.h"
 #include "sdgoods_wifi.h"
 
@@ -173,15 +174,20 @@ static const char k_html[] =
     "  fetch(\"/img?name=\"+encodeURIComponent(it.name)).then(function(r){return r.arrayBuffer()})"
     "    .then(function(ab){"
     "      var u=new Uint8Array(ab);"
-    "      if(u.length<5)return;"
-    "      var h=(u[0]|(u[1]<<8)|(u[2]<<16)|(u[3]<<24))>>>0;"
-    "      var w=(h>>>10)&0x7ff,ht=(h>>>21)&0x7ff;"
-    "      if(w<1||ht<1||u.length<4+w*ht*2)return;"
+    "      /* .banim 动图是 BANM 头(14B)+RGB565 首帧；.bin 位图是 4B 头。都取首帧当缩略图 */"
+    "      var off=4,w=0,ht=0;"
+    "      if(u[0]==66&&u[1]==65&&u[2]==78&&u[3]==77){"
+    "        w=u[6]|(u[7]<<8);ht=u[8]|(u[9]<<8);off=14;"
+    "      }else{"
+    "        var h=(u[0]|(u[1]<<8)|(u[2]<<16)|(u[3]<<24))>>>0;"
+    "        w=(h>>>10)&0x7ff;ht=(h>>>21)&0x7ff;"
+    "      }"
+    "      if(w<1||ht<1||u.length<off+w*ht*2)return;"
     "      it.cv.width=w;it.cv.height=ht;"
     "      var g=it.cv.getContext(\"2d\");"
     "      var id=g.createImageData(w,ht),o=id.data;"
     "      for(var i=0;i<w*ht;i++){"
-    "        var b0=u[4+i*2],b1=u[5+i*2];"
+    "        var b0=u[off+i*2],b1=u[off+i*2+1];"
     "        var r5=b0>>3,g6=((b0&7)<<3)|(b1>>5),b5=b1&31;"
     "        var q=i*4;"
     "        o[q]=(r5*255/31)|0;o[q+1]=(g6*255/63)|0;o[q+2]=(b5*255/31)|0;o[q+3]=255;"
@@ -216,7 +222,7 @@ static const char k_html[] =
     "        d.appendChild(im);"
     "      }"
     "      if(f.bad){var t=document.createElement(\"div\");t.className=\"warn\";t.textContent=\"文件损坏 请删除\";d.appendChild(t)}"
-    "      else if(f.gif){var t=document.createElement(\"div\");t.className=\"gif\";t.textContent=\"GIF\";d.appendChild(t)}"
+    "      else if(f.anim){var t=document.createElement(\"div\");t.className=\"gif\";t.textContent=\"ANIM\";d.appendChild(t)}"
     "      var x=document.createElement(\"div\");x.className=\"del\";x.textContent=\"×\";"
     "      x.onclick=function(){if(confirm(\"删除 \"+f.name+\" ?\")){"
     "        fetch(\"/delete?name=\"+encodeURIComponent(f.name),{method:\"POST\",cache:\"no-store\"})"
@@ -727,10 +733,13 @@ static esp_err_t h_list(httpd_req_t *req)
     for (int i = 0; err == ESP_OK && i < n; i++) {
         /* "bad":true 表示这个文件过不了 .bin 自校验（历史截断文件），
          * 设备会跳过不显示；网页上要标出来，让用户点 × 删掉。 */
-        snprintf(buf, sizeof(buf), "%s{\"name\":\"%s\",\"gif\":%s,\"raw\":%s,\"bad\":%s}",
+        /* "anim":true = .banim（预渲染动图）。它和 .bin 一样是原始 RGB565，
+         * 网页用 canvas 还原首帧当缩略图，所以也标 raw。 */
+        snprintf(buf, sizeof(buf), "%s{\"name\":\"%s\",\"gif\":%s,\"raw\":%s,\"anim\":%s,\"bad\":%s}",
                  (i == 0) ? "" : ",", badge_store_name(i),
                  badge_store_is_gif(i) ? "true" : "false",
-                 ext_is(badge_store_name(i), "bin") ? "true" : "false",
+                 (ext_is(badge_store_name(i), "bin") || badge_store_is_anim(i)) ? "true" : "false",
+                 badge_store_is_anim(i) ? "true" : "false",
                  badge_store_is_bad(i) ? "true" : "false");
         err = httpd_resp_sendstr_chunk(req, buf);
     }
@@ -818,6 +827,47 @@ static esp_err_t h_upload(httpd_req_t *req)
     }
     s_dirty = true;
     ESP_LOGI(TAG, "upload ok: %s (%u bytes)", name, (unsigned)got);
+
+    /* GIF 不在设备上在线解码 —— 交给后台任务转成 .banim（预渲染好的 360x360 帧）。
+     * 真机实测 lv_gif 每帧要 397ms（LVGL 线程被占满 ⇒ 卡、手势失灵、轮播停），
+     * 而 .banim 播放每帧只要一次整屏重绘。转换要几秒，所以这里只排队、不等待：
+     * HTTP 立刻回 ok，屏幕上那张 GIF 先按老方式显示，转完自动替换。 */
+    if (ext_is(name, "gif")) {
+        /* 找到刚落盘的实际文件名（存盘时会加 <序号>_ 前缀） */
+        char stored[BADGE_NAME_MAX] = {0};
+        const size_t want_len = strlen(name);
+        for (int i = 0; i < badge_store_count(); i++) {
+            const char *fn = badge_store_name(i);
+            if (!fn) {
+                continue;
+            }
+            const size_t fl = strlen(fn);
+            if (fl >= want_len && strcmp(fn + (fl - want_len), name) == 0) {
+                snprintf(stored, sizeof(stored), "%s", fn);
+                break;
+            }
+        }
+        if (stored[0]) {
+            /* 输出名沿用同一个 <序号> 前缀 + .banim：轮播顺序保持不变 */
+            char out_name[BADGE_NAME_MAX];
+            snprintf(out_name, sizeof(out_name), "%s", stored);
+            char *dot = strrchr(out_name, '.');
+            if (dot) {
+                *dot = 0;
+            }
+            strlcat(out_name, BADGE_ANIM_EXT, sizeof(out_name));
+
+            for (int i = 0; i < badge_store_count(); i++) {
+                if (badge_store_name(i) && strcmp(badge_store_name(i), stored) == 0) {
+                    if (!badge_anim_queue_gif(badge_store_fs_path(i), badge_store_path(i), out_name)) {
+                        ESP_LOGW(TAG, "cannot queue anim conversion for %s", stored);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
     httpd_resp_set_type(req, "text/plain");
     return httpd_resp_sendstr(req, "ok");
 }
@@ -891,7 +941,9 @@ static esp_err_t h_img(httpd_req_t *req)
     const bool png = ext_is(name, "png");
     /* .bin 是 LVGL 原生位图，浏览器不认识，给 octet-stream 只会触发下载；
      * 这里没有在线预览的需求（缩略图由网页用占位块代替），随便给个图片 MIME 更安全。 */
-    httpd_resp_set_type(req, gif ? "image/gif" : png ? "image/png" : "image/bmp");
+    const bool anim = badge_store_is_anim(idx);
+    httpd_resp_set_type(req, gif ? "image/gif" : png ? "image/png" :
+                             anim ? "application/octet-stream" : "image/bmp");
     /* 同名文件重传后 URL 不变，不禁缓存会让人看到旧图 */
     httpd_resp_set_hdr(req, "Cache-Control", "no-store, no-cache, must-revalidate");
 

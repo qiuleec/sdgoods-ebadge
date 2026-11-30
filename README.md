@@ -88,7 +88,11 @@ LVGL 每次 `lv_img_set_src()` 都会在 **LVGL 线程里整幅解码** PNG。36
 
 改完之后翻页耗时从 1~2 秒降到 **18~233 ms**（多为 60~190 ms），设备端零解码。
 
-GIF 是**原样上传**的（保留动图，但同样受 16 位色限制）。GIF 分支刻意不做缩放：真机上放大后每帧重绘 360×360 会让点击被拖到丢帧，所以 GIF 以原始尺寸居中显示。
+GIF 同样受 16 位色限制，但**不在设备上在线解码**：上传后设备会把它转成自己的 `.banim`（每一帧预先缩成 360×360 RGB565 的连续帧），播放在 PSRAM 里翻指针，零解码。
+
+为什么必须这么做（真机实测）：LVGL 的 `lv_gif` 是逐帧在线解 LZW 的，一张 540×569 / 20 帧的动图**每帧要 397 ms**（日志 `lvgl jank: gap=400ms self=397ms`）。一帧就占满整个 UI 线程，于是同时出现三个症状：动图只有约 2 fps、顶部/底部手势失灵、自动轮播也停住。转成 `.banim` 后每帧只剩一次整屏重绘（约 15 ms），且尺寸在上传时就规整成 360×360（等比 contain + 黑边），不会再被裁。
+
+转换在**后台任务**里做（约 2 秒，屏上显示 `CONVERTING ANIMATION...`），成功后删掉原 `.gif`。帧数上限 10 帧（2.6 MB）：写 flash 期间 cache 关闭，再多就会卡得能感觉到。
 
 ---
 
@@ -144,7 +148,7 @@ python tools/sdgoods_publish.py set-token "sdg_你的令牌"   # 只需一次，
 # ⚠️ 必须用 tools/pub.py 而不是直接跑 sdgoods_publish.py（原因见下）
 python tools/pub.py mcp-whoami                             # 核对令牌账号
 python tools/pub.py mcp-firmwares                          # 看自己已上架的记录
-python tools/pub.py mcp-update <id> --file dist/EBADGE_app.bin --version 1.0.2
+python tools/pub.py mcp-update <id> --file dist/EBADGE_app.bin --version 1.0.3
 python tools/pub.py mcp-upload --file dist/EBADGE_app.bin \
     --name "电子吧唧 · 传图版" --category tool --version 1.0.0 \
     --desc-zh "..." --shots shot1.jpg shot2.jpg
@@ -169,7 +173,8 @@ HTTP 403 {"title":"Error 1010: Access denied",
 
 ```
 main/apps/
-├── ui_badge.c        # ★ 界面：整屏显示、GIF/静图、手势状态机、地址浮层
+├── ui_badge.c        # ★ 界面：整屏显示、动图/静图、手势状态机、地址浮层
+├── badge_anim.c      # GIF → .banim 转换 + 零解码播放（缓存 / 后台预热）
 ├── badge_httpd.c     # ★ 热点 + esp_http_server + 内嵌网页（含前端转码 JS）
 ├── badge_store.c     # ★ 媒体仓库：FATFS 流式写、NVS 单调序号、自注册 LVGL 文件驱动
 ├── apps_registry.c   # 应用注册 + 电源键「一级返回」钩子

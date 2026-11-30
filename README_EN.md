@@ -88,7 +88,11 @@ Every `lv_img_set_src()` decodes the whole PNG **on the LVGL thread**. A 360×36
 
 After the change, flips went from 1–2 s to **18–233 ms** (mostly 60–190 ms), with zero decode on the device.
 
-GIFs are uploaded **as-is** (animation preserved, still limited to 16-bit colour). The GIF branch deliberately does not scale: on device, upscaling redraws 360×360 per frame and makes taps lag, so GIFs stay at their native size, centred.
+GIFs are still limited to 16-bit colour, but are **never decoded on the device at runtime**: after upload the badge converts each GIF into its own `.banim` (every frame pre-scaled to 360×360 RGB565, stored as consecutive frames). Playback just swaps a pointer inside PSRAM — zero decoding.
+
+Why this is required (measured on the real device): LVGL's `lv_gif` decodes LZW per frame *on the LVGL thread*. A 540×569 / 20-frame GIF cost **397 ms per frame** (`lvgl jank: gap=400ms self=397ms`), saturating the UI thread. That single cause produced three symptoms at once: roughly 2 fps playback, dead top/bottom gestures, and a stalled slideshow. With `.banim` each frame is one full-screen redraw (~15 ms), and the size is normalised to a 360×360 canvas at upload time (aspect-preserving contain + black bars), so nothing is cropped.
+
+Conversion runs in a **background task** (~2 s, screen shows `CONVERTING ANIMATION...`), and the original `.gif` is deleted on success. Frames are capped at 10 (2.6 MB): writing flash disables the instruction cache, and more than that becomes noticeable.
 
 ---
 
@@ -137,7 +141,8 @@ python -m esptool --chip esp32s3 -p <port> -b 115200 \
 
 ```
 main/apps/
-├── ui_badge.c        # ★ UI: full-screen image/GIF, gesture state machine, address overlay
+├── ui_badge.c        # ★ UI: full-screen image/animation, gesture state machine, address overlay
+├── badge_anim.c      # GIF → .banim conversion + zero-decode playback (cache / preload)
 ├── badge_httpd.c     # ★ hotspot + esp_http_server + embedded page (with the transcoding JS)
 ├── badge_store.c     # ★ media store: FATFS streaming writes, monotonic NVS sequence, LVGL FS driver
 ├── apps_registry.c   # app registration + power-key "one level back" hook
