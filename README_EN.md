@@ -45,7 +45,9 @@ Join that hotspot and open `http://192.168.4.1/` in a browser. Tap "select image
 
 ### 3. Optionally join your own router
 
-The web page has a "join the same Wi-Fi" card: enter SSID and password and the badge joins your router while keeping its own hotspot (APSTA). Once it has an IP, the on-screen footer shows its LAN address, e.g. `DEVICE IP / http://192.168.0.132/`. After that, a phone on the same Wi-Fi can upload **without switching hotspots**. Credentials are stored in NVS and reconnect automatically on boot.
+The web page has a "join the same Wi-Fi" card: enter SSID and password and the badge joins your router while keeping its own hotspot (APSTA). Once it has an IP, the on-screen footer shows its LAN address, e.g. `DEVICE IP / http://192.168.0.132/`. After that, a phone on the same Wi-Fi can upload **without switching hotspots**. 
+
+The badge already gets its Wi-Fi from the launcher, so this app **reuses the system STA credentials** (`esp_wifi_get_config(WIFI_IF_STA)`) whenever they exist and only falls back to its own copy otherwise. The on-screen address is not taken from a single `IP_EVENT_STA_GOT_IP` either — that event may fire before the app subscribes — so the current IP is re-read from the netif every frame.
 
 ### Gestures
 
