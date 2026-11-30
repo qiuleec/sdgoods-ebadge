@@ -42,6 +42,7 @@
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_netif.h"
+#include "esp_timer.h"
 #include "esp_wifi.h"
 #include "esp_wifi_default.h"
 #include "esp_http_server.h"
@@ -83,6 +84,7 @@ static void ensure_evt_hook(void);    /* Wi-Fi 事件订阅（拿 IP / 断开都
 static char           s_sta_ssid[33];
 static char           s_sta_pass[65];
 static char           s_sta_ip[16];
+static int64_t        s_last_sync_us;   /* 上次从 netif 兜底抄状态的时刻（1 秒一次） */
 
 static const char k_html[] =
     "<!DOCTYPE html>"
@@ -454,6 +456,96 @@ static bool nvs_load_str(const char *key, char *out, size_t out_len)
     return out[0] != 0;
 }
 
+/* ---------------------------------------------------------------------------
+ * 凭据来源：**信驱动，不信本应用自己的 NVS**
+ *
+ * ESP-IDF 的 Wi-Fi 驱动自己会把 sta.ssid / sta.pswd 存进 NVS 的 "nvs.net80211"
+ * 命名空间（CONFIG_ESP_WIFI_NVS_ENABLED=y），设备在启动器 / 出厂固件里配过的网
+ * 就存在那儿。本应用另有一套 "badge" 命名空间（老版本留下的），两套会打架：
+ * 用户在启动器里连好了路由器，进来却因为本应用自己那份是空/过期，屏幕还写着
+ * 192.168.4.1（真机反馈）。
+ *
+ * 所以规则改成：驱动里有凭据 ⇒ 直接沿用（不许再 set_config 覆盖，也不需要重配）；
+ * 驱动里没有 ⇒ 才退回本应用保存过的那份。
+ * ------------------------------------------------------------------------- */
+static bool sta_cfg_from_driver(char *ssid, size_t ssid_sz, char *pass, size_t pass_sz)
+{
+    wifi_config_t wc;
+    memset(&wc, 0, sizeof(wc));
+    if (esp_wifi_get_config(WIFI_IF_STA, &wc) != ESP_OK) {
+        return false;
+    }
+    /* ssid 是 uint8_t[32]，满 32 字节时没有结尾 0，必须自己截断 */
+    const size_t sl = strnlen((const char *)wc.sta.ssid, sizeof(wc.sta.ssid));
+    if (sl == 0) {
+        return false;
+    }
+    const size_t n = (sl < ssid_sz - 1) ? sl : ssid_sz - 1;
+    memcpy(ssid, wc.sta.ssid, n);
+    ssid[n] = 0;
+    strlcpy(pass, (const char *)wc.sta.password, pass_sz);
+    return true;
+}
+
+/* 解析出「要用哪个路由器」并填好 s_sta_ssid / s_sta_pass。
+ * 返回 true = 有可用凭据（来源可能是驱动 NVS，也可能是本应用保存的那份）。
+ * 是否需要 set_config 由 wifi_use_sta() 自己比对驱动里的当前配置决定。 */
+static bool sta_resolve_cred(void)
+{
+    char ssid[33] = {0};
+    char pass[65] = {0};
+    if (sta_cfg_from_driver(ssid, sizeof(ssid), pass, sizeof(pass))) {
+        strlcpy(s_sta_ssid, ssid, sizeof(s_sta_ssid));
+        strlcpy(s_sta_pass, pass, sizeof(s_sta_pass));
+        ESP_LOGI(TAG, "STA creds from system (nvs net80211): '%s'", s_sta_ssid);
+        return true;
+    }
+    if (nvs_load_str(NVS_KEY_SSID, ssid, sizeof(ssid))) {
+        (void)nvs_load_str(NVS_KEY_PASS, pass, sizeof(pass));
+        strlcpy(s_sta_ssid, ssid, sizeof(s_sta_ssid));
+        strlcpy(s_sta_pass, pass, sizeof(s_sta_pass));
+        ESP_LOGI(TAG, "STA creds from app (badge ns): '%s'", s_sta_ssid);
+        return true;
+    }
+    ESP_LOGI(TAG, "no wifi creds anywhere: hotspot only");
+    return false;
+}
+
+/* 从 netif 抄一遍 STA 的真实状态。
+ *
+ * 为什么不能只靠 Wi-Fi 事件：驱动在 esp_wifi_start() 时就会用 NVS 里的凭据自动连上，
+ * 那条 IP_EVENT 可能在我们订阅事件之前就发完了 ⇒ 永久错过，屏幕上于是停在
+ * 192.168.4.1，而手机其实应该打开 http://<设备IP>/（真机反馈的正是这个）。
+ * 每秒最多抄一次，成本只是读一次 netif 的 IP。 */
+static void sta_sync_from_netif(void)
+{
+    const int64_t now = esp_timer_get_time();
+    if (s_last_sync_us != 0 && now - s_last_sync_us < 500000) {
+        return;
+    }
+    s_last_sync_us = now;
+
+    esp_netif_t *nif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    if (!nif) {
+        return;
+    }
+    esp_netif_ip_info_t ip;
+    if (esp_netif_get_ip_info(nif, &ip) == ESP_OK && ip.ip.addr != 0) {
+        char buf[16];
+        snprintf(buf, sizeof(buf), IPSTR, IP2STR(&ip.ip));
+        if (strcmp(buf, s_sta_ip) != 0) {
+            snprintf(s_sta_ip, sizeof(s_sta_ip), "%s", buf);
+            snprintf(s_url, sizeof(s_url), "http://%s/", s_sta_ip);
+            ESP_LOGI(TAG, "STA ip from netif: %s", s_sta_ip);
+        }
+        s_sta_state = STA_CONNECTED;
+    } else if (s_sta_state == STA_CONNECTED) {
+        /* 连上过又掉了：交给驱动重连，屏幕先回到「正在连」 */
+        s_sta_state = STA_CONNECTING;
+        s_sta_ip[0] = 0;
+    }
+}
+
 /* 从 AP 切到 STA（连路由器）。成功返回 ESP_OK 且 s_url 变成局域网地址。 */
 static esp_err_t wifi_use_sta(const char *ssid, const char *pass)
 {
@@ -478,14 +570,24 @@ static esp_err_t wifi_use_sta(const char *ssid, const char *pass)
         return err;
     }
 
-    wifi_config_t wc;
-    memset(&wc, 0, sizeof(wc));
-    strlcpy((char *)wc.sta.ssid, s_sta_ssid, sizeof(wc.sta.ssid));
-    strlcpy((char *)wc.sta.password, s_sta_pass, sizeof(wc.sta.password));
-    wc.sta.threshold.authmode = (s_sta_pass[0] != 0) ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
-    err = esp_wifi_set_config(WIFI_IF_STA, &wc);
-    if (err != ESP_OK) {
-        return err;
+    /* 驱动里已经是同一个 SSID 就别再 set_config：重复写会把驱动刚建好的
+     * 连接状态冲掉，重连一次要多花 1~2 秒（用户在启动器里已经连好网的情况下尤其明显）。 */
+    char cur_ssid[33] = {0};
+    char cur_pass[65] = {0};
+    const bool same = sta_cfg_from_driver(cur_ssid, sizeof(cur_ssid), cur_pass, sizeof(cur_pass))
+                      && strcmp(cur_ssid, s_sta_ssid) == 0
+                      && strcmp(cur_pass, s_sta_pass) == 0;
+
+    if (!same) {
+        wifi_config_t wc;
+        memset(&wc, 0, sizeof(wc));
+        strlcpy((char *)wc.sta.ssid, s_sta_ssid, sizeof(wc.sta.ssid));
+        strlcpy((char *)wc.sta.password, s_sta_pass, sizeof(wc.sta.password));
+        wc.sta.threshold.authmode = (s_sta_pass[0] != 0) ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
+        err = esp_wifi_set_config(WIFI_IF_STA, &wc);
+        if (err != ESP_OK) {
+            return err;
+        }
     }
     if (!s_radio_up) {
         s_sta_state = STA_CONNECTING;
@@ -496,6 +598,13 @@ static esp_err_t wifi_use_sta(const char *ssid, const char *pass)
         }
         s_radio_up = true;
         (void)sdgoods_wifi_apply_tx_power();   /* stop/start 之后补一次（见 sdgoods_wifi.h） */
+    }
+    /* 已经连上（IP 也在）就别断开重连 —— 那会把正在传图的手机踢掉 */
+    s_last_sync_us = 0;
+    sta_sync_from_netif();
+    if (s_sta_state == STA_CONNECTED && s_sta_ip[0] != 0) {
+        ESP_LOGI(TAG, "STA already online: '%s' %s", s_sta_ssid, s_sta_ip);
+        return ESP_OK;
     }
     s_sta_state = STA_CONNECTING;
     (void)esp_wifi_connect();
@@ -832,6 +941,14 @@ bool badge_httpd_is_sta(void)
     return s_sta_state != STA_IDLE;
 }
 
+void badge_httpd_tick(void)
+{
+    if (!s_running) {
+        return;
+    }
+    sta_sync_from_netif();
+}
+
 int badge_httpd_sta_state(void)
 {
     return s_sta_state;
@@ -978,6 +1095,13 @@ esp_err_t badge_httpd_start(void)
     (void)esp_read_mac(mac, ESP_MAC_WIFI_SOFTAP);
     snprintf(s_ssid, sizeof(s_ssid), "%s-%02X%02X", AP_SSID_PREFIX, mac[4], mac[5]);
 
+    /* ★ 先认凭据再起射频：ap_radio_up() 会按「有没有配过路由器」决定
+     * 用 AP 还是 APSTA。以前是先起纯 AP 再补 STA，中间那次 set_mode 会让
+     * 驱动把刚连上的 STA 掉一次线（手机侧表现：地址先是对的、几秒后又变回去）。 */
+    if (!s_sta_ssid[0]) {
+        (void)sta_resolve_cred();
+    }
+
     err = ap_radio_up();
     if (err != ESP_OK) {
         return err;
@@ -1020,14 +1144,16 @@ esp_err_t badge_httpd_start(void)
 
     s_running = true;
 
-    /* 配过路由器就顺手连上（APSTA）：之后手机不切 Wi-Fi 也能传图。
-     * 连不上不影响热点，网页里能看到失败原因。 */
-    char ssid_saved[33] = {0};
-    if (s_sta_state == STA_IDLE && nvs_load_str(NVS_KEY_SSID, ssid_saved, sizeof(ssid_saved))) {
-        char pass_saved[65] = {0};
-        (void)nvs_load_str(NVS_KEY_PASS, pass_saved, sizeof(pass_saved));
-        (void)wifi_use_sta(ssid_saved, pass_saved);
+    /* 设备上已经配过 Wi-Fi（驱动 NVS 里有）就沿用，不再让用户重配一次：
+     * 连上之后手机和徽章在同一个路由器下，直接用设备 IP 打开网页即可。
+     * 连不上也不影响热点，网页里能看到失败原因。 */
+    if (s_sta_state == STA_IDLE && sta_resolve_cred()) {
+        (void)wifi_use_sta(s_sta_ssid, s_sta_pass);
     }
+
+    /* 抄一次 netif：驱动可能在订阅事件之前就已经拿到 IP 了（见 sta_sync_from_netif） */
+    s_last_sync_us = 0;
+    sta_sync_from_netif();
 
     ESP_LOGI(TAG, "AP ready: SSID=%s PASS=%s URL=%s (sta=%d)", s_ssid, BADGE_AP_PASS, s_url, s_sta_state);
     return ESP_OK;

@@ -620,6 +620,10 @@ void ui_badge_poll(void)
 
     gesture_poll();
 
+    /* 先把 netif 里的真实 IP 抄进状态机：驱动可能在订阅 Wi-Fi 事件之前
+     * 就已经连上网了（设备在启动器里配过网），只靠事件会永远停在 192.168.4.1。 */
+    badge_httpd_tick();
+
     /* Wi-Fi 状态变化（正在连 → 拿到 IP / 掉线）要立刻反映到提示条上：
      * 连上路由器后屏幕给的地址必须是设备真实 IP，不能停在 192.168.4.1。 */
     if (badge_httpd_running()) {

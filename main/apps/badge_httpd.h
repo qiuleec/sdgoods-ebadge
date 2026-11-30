@@ -47,6 +47,11 @@ bool badge_httpd_is_sta(void);
 int         badge_httpd_sta_state(void);
 const char *badge_httpd_sta_ip(void);
 
+/* 每帧调一次（很便宜）：把 netif 里的真实 IP 抄进状态机。
+ * 驱动会在 esp_wifi_start() 时用 NVS 里的凭据自动连网，那条 IP_EVENT 可能
+ * 早于本应用订阅事件就发完了 —— 只靠事件会永远停在 192.168.4.1。 */
+void        badge_httpd_tick(void);
+
 /* 有没有文件被上传/删除过。UI 每帧取一次，取到 true 表示需要刷新列表。 */
 bool badge_httpd_take_dirty(void);
 
