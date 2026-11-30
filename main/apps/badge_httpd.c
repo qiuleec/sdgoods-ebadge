@@ -53,6 +53,8 @@
 
 #include "badge_anim.h"     /* GIF 上传后转成 .banim：设备端不做在线解码 */
 #include "badge_store.h"
+#include "esp_heap_caps.h"
+#include "sdgoods_jpeg.h"    /* 缩略图：设备端把 RGB565 编成 JPEG（约 4KB） */
 #include "sdgoods_wifi.h"
 
 static const char *TAG = "badge_httpd";
@@ -164,37 +166,17 @@ static const char k_html[] =
     "<script>"
     "var $=function(i){return document.getElementById(i)};"
     "function fmt(b){return b>1048576?(b/1048576).toFixed(1)+\" MB\":Math.round(b/1024)+\" KB\"}"
-    "/* .bin 缩略图：设备是一次请求一个文件的单线程 httpd，同时发 3 个 259 KB 的请求"
-    "   会把它的 socket 排队排到超时（真机踩过：图片一直转圈不出来）。"
-    "   所以排成队列，一张画完再取下一张。 */"
+    "/* 缩略图由**设备**出图：/thumb 直接回一张 132x132 的 JPEG（约 4 KB）。"
+    "   以前是前端 fetch /img 拿整份文件（.bin 259 KB、动图 2.5 MB）再逐像素还原，"
+    "   而设备 httpd 是单线程的，一张张排队下必然拖死 —— 网页上就永远看不到图。"
+    "   仍然排队：一张加载完再取下一张，别给单线程的 httpd 加并发。 */"
     "var thumbQueue=[],thumbBusy=false;"
     "function pumpThumbs(){"
     "  if(thumbBusy||!thumbQueue.length)return;"
     "  var it=thumbQueue.shift();thumbBusy=true;"
-    "  fetch(\"/img?name=\"+encodeURIComponent(it.name)).then(function(r){return r.arrayBuffer()})"
-    "    .then(function(ab){"
-    "      var u=new Uint8Array(ab);"
-    "      /* .banim 动图是 BANM 头(14B)+RGB565 首帧；.bin 位图是 4B 头。都取首帧当缩略图 */"
-    "      var off=4,w=0,ht=0;"
-    "      if(u[0]==66&&u[1]==65&&u[2]==78&&u[3]==77){"
-    "        w=u[6]|(u[7]<<8);ht=u[8]|(u[9]<<8);off=14;"
-    "      }else{"
-    "        var h=(u[0]|(u[1]<<8)|(u[2]<<16)|(u[3]<<24))>>>0;"
-    "        w=(h>>>10)&0x7ff;ht=(h>>>21)&0x7ff;"
-    "      }"
-    "      if(w<1||ht<1||u.length<off+w*ht*2)return;"
-    "      it.cv.width=w;it.cv.height=ht;"
-    "      var g=it.cv.getContext(\"2d\");"
-    "      var id=g.createImageData(w,ht),o=id.data;"
-    "      for(var i=0;i<w*ht;i++){"
-    "        var b0=u[off+i*2],b1=u[off+i*2+1];"
-    "        var r5=b0>>3,g6=((b0&7)<<3)|(b1>>5),b5=b1&31;"
-    "        var q=i*4;"
-    "        o[q]=(r5*255/31)|0;o[q+1]=(g6*255/63)|0;o[q+2]=(b5*255/31)|0;o[q+3]=255;"
-    "      }"
-    "      g.putImageData(id,0,0);"
-    "    }).catch(function(){})"
-    "    .then(function(){thumbBusy=false;pumpThumbs()});"
+    "  it.im.onload=function(){thumbBusy=false;pumpThumbs()};"
+    "  it.im.onerror=function(){thumbBusy=false;pumpThumbs()};"
+    "  it.im.src=\"/thumb?name=\"+encodeURIComponent(it.name);"
     "}"
     "function reload(){"
     "  fetch(\"/list\",{cache:\"no-store\"}).then(function(r){return r.json()}).then(function(j){"
@@ -213,10 +195,11 @@ static const char k_html[] =
     "        /* .bin 是设备原生位图（4 字节头 + RGB565），浏览器不能直接当图片显示。"
     "           但格式极简单，这里直接取字节在 canvas 上还原 —— 不占设备 CPU，"
     "           也不用在固件里塞 PNG 编码器。 */"
-    "        var cv=document.createElement(\"canvas\");"
-    "        cv.style.cssText=\"width:100%;height:100%;object-fit:contain;background:#000\";"
-    "        d.appendChild(cv);"
-    "        thumbQueue.push({cv:cv,name:f.name});"
+    "        /* 设备端已编成 JPEG，这里就是一张普通图片 */"
+    "        var im=document.createElement(\"img\");"
+    "        im.style.cssText=\"width:100%;height:100%;object-fit:contain;background:#000\";"
+    "        d.appendChild(im);"
+    "        thumbQueue.push({im:im,name:f.name});"
     "      } else {"
     "        var im=document.createElement(\"img\");im.src=\"/img?name=\"+encodeURIComponent(f.name);"
     "        d.appendChild(im);"
@@ -275,11 +258,15 @@ static const char k_html[] =
     "  im.onload=function(){"
     "    var w=im.naturalWidth,h=im.naturalHeight;"
     "    /* 一律输出 360x360 画布：设备侧 LVGL 8 的 lv_img_set_zoom 走 transform 分支，"
-    "       真机对 .bin 直接画不出（全黑）。所以缩放必须在这里做完，"
-    "       图片按「contain」方式等比缩放居中，空出来的部分填黑边。 */"
+    "       真机对 .bin 直接画不出（全黑）。所以缩放必须在这里做完。"
+    "       [!] 这块屏是**直径 360 的圆屏**，四角会被圆边切掉（见 sdgoods_ui.h）。"
+    "       按方形铺满画布，图的四个角就在圆外 —— 真机上就是「图被切得很厉害」。"
+    "       所以按「四角正好落在圆上」贴合：sh=360/sqrt(a^2+1)，sw=a*sh，"
+    "       方形图最大 254x254；其余填黑。 */"
     "    var cw=360,ch=360;"
-    "    var k=Math.min(cw/w,ch/h);"
-    "    var dw=Math.max(1,Math.round(w*k)),dh=Math.max(1,Math.round(h*k));"
+    "    var k=360/Math.sqrt(w*w+h*h);"
+    "    /* k 已保证对角线=直径、四角落在圆上；再夹一下防取整越界 */"
+    "    var dw=Math.max(1,Math.min(cw,Math.round(w*k))),dh=Math.max(1,Math.min(ch,Math.round(h*k)));"
     "    var c=document.createElement(\"canvas\");c.width=cw;c.height=ch;"
     "    var g=c.getContext(\"2d\");g.fillStyle=\"#000\";g.fillRect(0,0,cw,ch);"
     "    g.drawImage(im,Math.round((cw-dw)/2),Math.round((ch-dh)/2),dw,dh);"
@@ -727,7 +714,15 @@ static esp_err_t h_list(httpd_req_t *req)
     httpd_resp_set_hdr(req, "Cache-Control", "no-store, no-cache, must-revalidate");
     httpd_resp_set_hdr(req, "Pragma", "no-cache");
     const int n = badge_store_rescan();
-    char buf[96];
+    /* This buffer must hold ONE complete file record. A name can be 39 bytes
+     * (sequence prefix + original name), and a record looks like
+     *   ,{"name":"...","gif":false,"raw":true,"anim":true,"bad":false}
+     * which is 98 characters. It used to be char[96] -- once the "anim" field
+     * was added it no longer fit, snprintf silently truncated, and the output
+     * became illegal JSON like {"files":[,{"name":"...","bad":fal]}.
+     * The browser r.json() threw, .catch swallowed it => the list was always
+     * empty. That is exactly the "web page shows no images" symptom. */
+    char buf[192];
     snprintf(buf, sizeof(buf), "{\"interval\":%d,\"files\":[", badge_store_interval());
     esp_err_t err = httpd_resp_sendstr_chunk(req, buf);
     for (int i = 0; err == ESP_OK && i < n; i++) {
@@ -735,12 +730,18 @@ static esp_err_t h_list(httpd_req_t *req)
          * 设备会跳过不显示；网页上要标出来，让用户点 × 删掉。 */
         /* "anim":true = .banim（预渲染动图）。它和 .bin 一样是原始 RGB565，
          * 网页用 canvas 还原首帧当缩略图，所以也标 raw。 */
-        snprintf(buf, sizeof(buf), "%s{\"name\":\"%s\",\"gif\":%s,\"raw\":%s,\"anim\":%s,\"bad\":%s}",
-                 (i == 0) ? "" : ",", badge_store_name(i),
-                 badge_store_is_gif(i) ? "true" : "false",
-                 (ext_is(badge_store_name(i), "bin") || badge_store_is_anim(i)) ? "true" : "false",
-                 badge_store_is_anim(i) ? "true" : "false",
-                 badge_store_is_bad(i) ? "true" : "false");
+        const int len = snprintf(buf, sizeof(buf), "%s{\"name\":\"%s\",\"gif\":%s,\"raw\":%s,\"anim\":%s,\"bad\":%s}",
+                                 (i == 0) ? "" : ",", badge_store_name(i),
+                                 badge_store_is_gif(i) ? "true" : "false",
+                                 (ext_is(badge_store_name(i), "bin") || badge_store_is_anim(i)) ? "true" : "false",
+                                 badge_store_is_anim(i) ? "true" : "false",
+                                 badge_store_is_bad(i) ? "true" : "false");
+        if (len < 0 || (size_t)len >= sizeof(buf)) {
+            /* Fail loudly instead of emitting half a record that breaks JSON.parse. */
+            ESP_LOGE(TAG, "list record truncated (need %d, have %u)", len, (unsigned)sizeof(buf));
+            err = ESP_FAIL;
+            break;
+        }
         err = httpd_resp_sendstr_chunk(req, buf);
     }
     if (err == ESP_OK) {
@@ -969,6 +970,141 @@ static esp_err_t h_img(httpd_req_t *req)
     return err;
 }
 
+/* GET /thumb?name=... -- thumbnail as JPEG, roughly 4 KB.
+ *
+ * Why this endpoint exists: the web page used to fetch /img for the WHOLE file
+ * and decode it pixel by pixel in JS. A .bin is 259 KB and a .banim is 2.5 MB,
+ * while the device httpd is single threaded (measured: /list stopped after 190
+ * bytes of headers, /img gave up around 21 KB). Downloading those one after
+ * another wedged the server, which is exactly the "uploaded images never show
+ * up on the web page" symptom.
+ *
+ * Now the device renders the thumbnail: read frame 0, downscale to 132x132,
+ * encode JPEG. 60x less traffic and the browser gets a real image.
+ * Encoder is the platform's sdgoods_jpeg (jpegenc, native RGB565 support).
+ */
+#define THUMB_SIZE 132
+
+static esp_err_t h_thumb(httpd_req_t *req)
+{
+    char name[64];
+    if (!query_get(uri_query(req->uri), "name", name, sizeof(name))) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "missing name");
+        return ESP_FAIL;
+    }
+    int idx = -1;
+    for (int i = 0; i < badge_store_count(); i++) {
+        if (strcmp(badge_store_name(i), name) == 0) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx < 0) {
+        httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "not found");
+        return ESP_FAIL;
+    }
+    const char *fp = badge_store_fs_path(idx);
+    FILE *f = fp ? fopen(fp, "rb") : NULL;
+    if (!f) {
+        httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "open failed");
+        return ESP_FAIL;
+    }
+
+    /* Read the header to locate frame 0 and learn the source size. */
+    uint32_t off = 0;
+    uint32_t sw = 0;
+    uint32_t sh = 0;
+    uint8_t hdr[BADGE_ANIM_HDR_SIZE];
+    if (fread(hdr, 1, 4, f) != 4) {
+        fclose(f);
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad header");
+        return ESP_FAIL;
+    }
+    if (hdr[0] == 'B' && hdr[1] == 'A' && hdr[2] == 'N' && hdr[3] == 'M') {
+        /* .banim: 14-byte header, frame 0 follows immediately. */
+        if (fread(hdr + 4, 1, BADGE_ANIM_HDR_SIZE - 4, f) != (BADGE_ANIM_HDR_SIZE - 4)) {
+            fclose(f);
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad header");
+            return ESP_FAIL;
+        }
+        sw = (uint32_t)hdr[6] | ((uint32_t)hdr[7] << 8);
+        sh = (uint32_t)hdr[8] | ((uint32_t)hdr[9] << 8);
+        off = BADGE_ANIM_HDR_SIZE;
+    } else {
+        /* .bin: 4-byte lv_img_header_t (cf 5 | pad 3 | res 2 | w 11 | h 11, LE). */
+        const uint32_t v = (uint32_t)hdr[0] | ((uint32_t)hdr[1] << 8) |
+                           ((uint32_t)hdr[2] << 16) | ((uint32_t)hdr[3] << 24);
+        sw = (v >> 10) & 0x7FFu;
+        sh = (v >> 21) & 0x7FFu;
+        off = 4;
+    }
+    if (sw == 0 || sh == 0 || sw > 1024 || sh > 1024) {
+        fclose(f);
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad size");
+        return ESP_FAIL;
+    }
+
+    const size_t src_bytes = (size_t)sw * sh * 2u;
+    uint8_t *src = heap_caps_malloc(src_bytes, MALLOC_CAP_SPIRAM);
+    uint8_t *dst = heap_caps_malloc((size_t)THUMB_SIZE * THUMB_SIZE * 2u, MALLOC_CAP_SPIRAM);
+    uint8_t *jpg = malloc(24 * 1024);
+    if (!src || !dst || !jpg) {
+        free(src);
+        free(dst);
+        free(jpg);
+        fclose(f);
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "no mem");
+        return ESP_FAIL;
+    }
+    const bool read_ok = (fseek(f, (long)off, SEEK_SET) == 0) &&
+                         (fread(src, 1, src_bytes, f) == src_bytes);
+    fclose(f);
+    if (!read_ok) {
+        free(src);
+        free(dst);
+        free(jpg);
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "truncated");
+        return ESP_FAIL;
+    }
+
+    /* Source pixels use lv_color_t's memory layout (CONFIG_LV_COLOR_16_SWAP=y):
+     *   byte0 = green_h(3) | red(5)<<3
+     *   byte1 = blue(5)     | green_l(3)<<5
+     * The JPEG encoder wants standard RGB565 (red in the high 5 bits), so
+     * reorder here; nearest neighbour downscale is enough for a thumbnail. */
+    for (uint32_t y = 0; y < THUMB_SIZE; y++) {
+        const uint32_t sy = (y * sh) / THUMB_SIZE;
+        const uint8_t *srow = src + (size_t)sy * sw * 2u;
+        uint8_t *drow = dst + (size_t)y * THUMB_SIZE * 2u;
+        for (uint32_t x = 0; x < THUMB_SIZE; x++) {
+            const uint32_t sx = (x * sw) / THUMB_SIZE;
+            const uint8_t b0 = srow[sx * 2u];
+            const uint8_t b1 = srow[sx * 2u + 1u];
+            const uint32_t r5 = (b0 >> 3) & 0x1Fu;
+            const uint32_t g6 = (((uint32_t)b0 & 0x07u) << 3) | (b1 >> 5);
+            const uint32_t bl = b1 & 0x1Fu;
+            const uint16_t c = (uint16_t)((r5 << 11) | (g6 << 5) | bl);
+            drow[x * 2u] = (uint8_t)(c & 0xFF);
+            drow[x * 2u + 1u] = (uint8_t)(c >> 8);
+        }
+    }
+    free(src);
+
+    const int jn = sdgoods_jpeg_encode_rgb565(dst, THUMB_SIZE, THUMB_SIZE, jpg, 24 * 1024);
+    free(dst);
+    if (jn <= 0) {
+        free(jpg);
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "encode failed");
+        return ESP_FAIL;
+    }
+
+    httpd_resp_set_type(req, "image/jpeg");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store, no-cache, must-revalidate");
+    const esp_err_t err = httpd_resp_send(req, (const char *)jpg, jn);
+    free(jpg);
+    return err;
+}
+
 /* ===========================================================================
  * 启动 / 停止
  * ========================================================================= */
@@ -1162,7 +1298,7 @@ esp_err_t badge_httpd_start(void)
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.server_port = 80;
     cfg.stack_size = 8192;
-    cfg.max_uri_handlers = 12;
+    cfg.max_uri_handlers = 14;
     cfg.lru_purge_enable = true;
     cfg.recv_wait_timeout = 20;
     cfg.send_wait_timeout = 20;
@@ -1185,6 +1321,7 @@ esp_err_t badge_httpd_start(void)
     static const httpd_uri_t u_del   = { .uri = "/delete",    .method = HTTP_POST, .handler = h_delete };
     static const httpd_uri_t u_iv    = { .uri = "/interval",  .method = HTTP_POST, .handler = h_interval };
     static const httpd_uri_t u_img   = { .uri = "/img",       .method = HTTP_GET,  .handler = h_img };
+    static const httpd_uri_t u_thumb = { .uri = "/thumb",     .method = HTTP_GET,  .handler = h_thumb };
     httpd_register_uri_handler(s_srv, &u_wifi);
     httpd_register_uri_handler(s_srv, &u_wifi2);
     httpd_register_uri_handler(s_srv, &u_index);
@@ -1193,6 +1330,7 @@ esp_err_t badge_httpd_start(void)
     httpd_register_uri_handler(s_srv, &u_del);
     httpd_register_uri_handler(s_srv, &u_iv);
     httpd_register_uri_handler(s_srv, &u_img);
+    httpd_register_uri_handler(s_srv, &u_thumb);
 
     s_running = true;
 

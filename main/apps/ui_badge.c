@@ -37,6 +37,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "esp_heap_caps.h"   /* heap_caps_malloc：静态图/动图缓冲都放 PSRAM */
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -71,6 +72,24 @@ static char       s_last_sta_ip[20];
 
 static int     s_index;
 static int64_t s_last_switch_us;
+/* 当前这张是还没转好的 .gif：屏上只写 CONVERTING，绝不去 lv_gif 解码它。 */
+static bool s_pending_gif;
+/* 静态 .bin 的像素缓冲：显示前**一次性**读进 PSRAM，之后每帧只是内存取像素。
+ *
+ * 为什么必须自己读：.bin 是 LVGL 原生格式，走 lv_img_set_src("S:/...") 时由 LVGL
+ * 的文件解码器负责读 —— 而本工程 CONFIG_LV_IMG_CACHE_DEF_SIZE=0（不缓存），
+ * 于是**每一帧重绘都把整份 259KB 重新读一遍**。真机日志就是这个：
+ *   lvgl jank: gap=241ms self=236ms px=129600/1f (ui self work)
+ * 更糟的是它一直在 FatFs 里读（还占着 CONFIG_FATFS_FS_LOCK 的锁），
+ * 同时 HTTP 上传要写同一个卷 ⇒ 上传被饿死，259KB 传了 102 秒。
+ * 自己读一次进 PSRAM 之后：显示零 I/O，上传不再被抢，两边都快。 */
+static uint8_t     *s_static_buf;
+static lv_img_dsc_t s_static_dsc;
+static char         s_static_path[BADGE_NAME_MAX];
+/* 转失败的那一张（太大 / 内存不够）。记下来别再排队 —— 否则每 2ms 重试一次，
+ * 会开一串任务把 PSRAM 吃光（真机踩过：设备假死、HTTP 全超时）。
+ * 换一张图/重新上传时清空。 */
+static char s_gif_giveup[BADGE_NAME_MAX];
 static int     s_known_count = -1;
 
 static void show_current(void);
@@ -187,10 +206,15 @@ static void update_hint(void)
 
     /* 正在把 GIF 转成 .banim：屏幕上明确告诉用户，别让它看着像卡死
      * （转换要写 2.6MB 到 FAT，写 flash 期间 cache 关闭，画面会冻住约 2 秒）。 */
-    if (badge_anim_busy()) {
+    if (badge_anim_busy() || s_pending_gif) {
         lv_obj_clear_flag(s_hint, LV_OBJ_FLAG_HIDDEN);
         lv_obj_move_foreground(s_hint);
-        lv_label_set_text(s_hint, "CONVERTING\nANIMATION...\n\nPLEASE WAIT");
+        /* 转换失败且不再重试时要说清楚，否则屏上永远停在 PLEASE WAIT。 */
+        if (s_pending_gif && !badge_anim_busy()) {
+            lv_label_set_text(s_hint, "ANIMATION\nTOO LARGE\n\nUSE A SHORTER GIF");
+        } else {
+            lv_label_set_text(s_hint, "CONVERTING\nANIMATION...\n\nPLEASE WAIT");
+        }
         return;
     }
 
@@ -252,9 +276,14 @@ static void stop_media(void)
         lv_obj_del(s_img);
         s_img = NULL;
     }
+    if (s_static_buf) {
+        free(s_static_buf);
+        s_static_buf = NULL;
+        s_static_path[0] = 0;
+    }
 }
 
-/* 只清屏上的对象，**不动** s_anim 的缓冲（轮播回来要复用，见下面 show_current） */
+/* 只清屏上的对象，**不动** s_anim / s_static_buf 的缓冲（轮播回来免重读，见 show_current） */
 static void detach_media(void)
 {
     if (s_gif) {
@@ -265,6 +294,60 @@ static void detach_media(void)
         lv_obj_del(s_img);
         s_img = NULL;
     }
+}
+
+/* 把 .bin 一次性读进 PSRAM，返回 lv_img_dsc_t 指针（数据指针指向 s_static_buf）。
+ * 头部 4 字节位域：cf 5 | always_zero 3 | reserved 2 | w 11 | h 11（小端）。 */
+static const lv_img_dsc_t *load_static_bin(const char *fs_path, const char *name)
+{
+    if (s_static_buf && strcmp(s_static_path, name) == 0) {
+        return &s_static_dsc;            /* 已经在内存里（轮播转回来，零 I/O） */
+    }
+    if (s_static_buf) {
+        free(s_static_buf);
+        s_static_buf = NULL;
+        s_static_path[0] = 0;
+    }
+    FILE *f = fopen(fs_path, "rb");
+    if (!f) {
+        return NULL;
+    }
+    uint8_t hdr[4];
+    if (fread(hdr, 1, 4, f) != 4) {
+        fclose(f);
+        return NULL;
+    }
+    const uint32_t v = (uint32_t)hdr[0] | ((uint32_t)hdr[1] << 8) | ((uint32_t)hdr[2] << 16) |
+                       ((uint32_t)hdr[3] << 24);
+    const uint32_t w = (v >> 10) & 0x7FFu;
+    const uint32_t h = (v >> 21) & 0x7FFu;
+    if (w == 0 || h == 0 || w > 1024 || h > 1024) {
+        fclose(f);
+        return NULL;
+    }
+    const size_t px = (size_t)w * h * 2u;
+    s_static_buf = heap_caps_malloc(px, MALLOC_CAP_SPIRAM);
+    if (!s_static_buf) {
+        fclose(f);
+        ESP_LOGE(TAG, "no psram for %s (%u bytes)", name, (unsigned)px);
+        return NULL;
+    }
+    const size_t got = fread(s_static_buf, 1, px, f);
+    fclose(f);
+    if (got != px) {
+        ESP_LOGW(TAG, "short read %u/%u for %s", (unsigned)got, (unsigned)px, name);
+        free(s_static_buf);
+        s_static_buf = NULL;
+        return NULL;
+    }
+    s_static_dsc.header.always_zero = 0;
+    s_static_dsc.header.cf = LV_IMG_CF_TRUE_COLOR;
+    s_static_dsc.header.w = (uint32_t)w;
+    s_static_dsc.header.h = (uint32_t)h;
+    s_static_dsc.data_size = (uint32_t)px;
+    s_static_dsc.data = s_static_buf;
+    snprintf(s_static_path, sizeof(s_static_path), "%s", name);
+    return &s_static_dsc;
 }
 
 static void show_current(void)
@@ -286,6 +369,7 @@ static void show_current(void)
         }
         s_index = idx;
     }
+    s_pending_gif = false;
     update_hint();
 
     const char *path = badge_store_path(s_index);
@@ -324,41 +408,35 @@ static void show_current(void)
     }
 
     if (badge_store_is_gif(s_index)) {
-        s_gif = lv_gif_create(s_scr);
-        lv_gif_set_src(s_gif, path);
-        /* 动图**不做缩放**，按原始分辨率居中。
-         * 真机实测：lv_gif 每帧重绘 = 画布像素数；240x240 放大到 360x360 等于
-         * 62500 px/帧、70~80 ms/帧（日志 lvgl jank gap=80ms px=62500），
-         * 点击事件被拖到丢帧，连 AP 按钮都点不动。原地居中后每帧只画 240x240。
-         * 静态图仍可铺满 —— 它只画一次，不影响交互。 */
-        lv_obj_center(s_gif);
+        /* ★ 不再用 lv_gif 播原始 .gif。
+         * 真机实测：lv_gif 每帧在 LVGL 线程里做一次 LZW，360x360 就是
+         * 397ms/帧（日志 lvgl jank gap=400ms self=397ms px=129600/1f）——
+         * 手感上就是「卡死 + 滑动失灵 + 轮播停」，而且它一帧还没解完，
+         * 后台的 .banim 转换就跟它抢 CPU，两件事互相拖。
+         * 现在：新传的 GIF 直接排队转成 .banim，转换期间屏上明确写
+         * CONVERTING，转完（badge_anim_take_dirty）自动换成零解码的动画。
+         * 代价是传完要等几秒才动，换来的是全程 60fps 的手感。 */
+        s_pending_gif = true;
+        update_hint();
+        return;
     } else {
-        s_img = lv_img_create(s_scr);
-        lv_img_set_src(s_img, path);
-        /* ⚠️ 必须先 update_layout 再取宽高。
-         * lv_img_set_src() 只把图片头里的 w/h 记到 img->w/h 并标记 self-size 变了，
-         * 对象的 coords 要等下一次 layout 才更新 —— 这时 lv_obj_get_width() 还是 0。
-         * 以前直接取，w/h 恒为 0 ⇒ 跳过缩放 ⇒ 620x620 的图按 100% 画在 360 屏上，
-         * 四周被裁掉（真机现象：「图片没显示全」）。 */
-        lv_obj_update_layout(s_img);
-        /* 短边铺满：LVGL 8 的 zoom 单位是 1/256，25600 = 100%（原尺寸） */
-        const uint32_t w = lv_obj_get_width(s_img);
-        const uint32_t h = lv_obj_get_height(s_img);
-        if (w > 0 && h > 0) {
-            int32_t sw = (int32_t)((360u * 256u) / w);
-            int32_t sh = (int32_t)((360u * 256u) / h);
-            int32_t zoom = (sw > sh) ? sw : sh;
-            if (zoom < 16) {
-                zoom = 16;
-            }
-            if (zoom > 2560) {
-                zoom = 2560;
-            }
-            if (zoom != 256) {
-                lv_img_set_zoom(s_img, (uint16_t)zoom);   /* 256 = 100%：别调，避免走 transform 分支 */
-            }
+        /* 静态 .bin：自己读进 PSRAM 再用内存 dsc 显示，不走 LVGL 文件解码器。
+         * 理由见 s_static_buf 的注释（不缓存 ⇒ 每帧重读整份 + 抢 FatFs 锁卡住上传）。
+         * 浏览器端已把图缩成「四角落在圆上」的尺寸并居中填黑，所以这里**不缩放、
+         * 不 zoom**（zoom 会走 LVGL 8 的 transform 分支，真机对 .bin 画不出来），
+         * 直接居中贴即可。 */
+        const lv_img_dsc_t *dsc = load_static_bin(badge_store_fs_path(s_index),
+                                                 badge_store_name(s_index));
+        if (dsc) {
+            s_img = lv_img_create(s_scr);
+            lv_img_set_src(s_img, dsc);
+            lv_obj_center(s_img);
+        } else {
+            /* 读不出来（头部坏/内存不够）：当坏图处理，别画 "No data" 白屏 */
+            ESP_LOGW(TAG, "cannot load %s", badge_store_name(s_index));
+            update_hint();
+            return;
         }
-        lv_obj_center(s_img);
     }
 
     /* ⚠️ 图片/动图是整屏铺满的，创建在底部控件**之后** ⇒ 层级更高，会把热点
@@ -406,6 +484,9 @@ static void queue_pending_gifs(void)
         const char *fn = badge_store_name(i);
         if (!fn) {
             return;
+        }
+        if (s_gif_giveup[0] && strcmp(s_gif_giveup, fn) == 0) {
+            continue;           /* 这张已经转失败过，别再排队（见 s_gif_giveup 注释） */
         }
         char out_name[BADGE_NAME_MAX];
         snprintf(out_name, sizeof(out_name), "%s", fn);
@@ -765,6 +846,15 @@ void ui_badge_poll(void)
     if (badge_anim_take_dirty()) {
         badge_store_rescan();
         const int after = badge_store_count();
+        /* 转换任务结束但当前这张还是 .gif ⇒ 转失败（原 GIF 没被删）。
+         * 记下名字不再重试：不然 queue_pending_gifs 每帧重排队。 */
+        if (s_index >= 0 && s_index < after && badge_store_is_gif(s_index)) {
+            const char *fn = badge_store_name(s_index);
+            if (fn) {
+                snprintf(s_gif_giveup, sizeof(s_gif_giveup), "%s", fn);
+                ESP_LOGW(TAG, "gif conversion failed, not retrying: %s", fn);
+            }
+        }
         ESP_LOGI(TAG, "anim converted: shown=%d now=%d", s_known_count, after);
         if (after <= 0) {
             s_index = 0;
@@ -783,6 +873,9 @@ void ui_badge_poll(void)
     if (badge_httpd_take_dirty()) {
         badge_store_rescan();
         const int after = badge_store_count();
+        /* 有新上传/删除 ⇒ 用户换内容了，把「转失败别再试」的记性清掉，
+         * 这样重传同一张 GIF 还能再试一次。 */
+        s_gif_giveup[0] = 0;
         ESP_LOGI(TAG, "list changed: shown=%d now=%d", s_known_count, after);
         if (after <= 0) {
             s_index = 0;

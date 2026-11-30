@@ -82,15 +82,28 @@ The device runs the stock `esp_http_server` on port 80:
 Every `lv_img_set_src()` decodes the whole PNG **on the LVGL thread**. A 360×360 image measured **200 ms to 2 s** on the real device — page flips felt dead. So the web page converts non-GIF images to **LVGL native raw565** before uploading:
 
 - 4-byte header: `cf | w << 10 | h << 21`, with `cf = 4` (`LV_IMG_CF_TRUE_COLOR`)
-- Pixels: a 360×360 canvas, RGB565, written **in `lv_color_t` memory layout** (this project has `CONFIG_LV_COLOR_16_SWAP=y`, and green is 6 bits: `b0 = (g>>5)&7 | ((r>>3)&31)<<3`, `b1 = (b>>3)&31 | ((g>>2)&7)<<5`)
-- Non-square images are scaled to fit (contain) and centred with black padding — otherwise they hit LVGL's zoom transform path, which renders nothing (black screen) on this hardware
+- Pixels: a 360×360 canvas (content scaled and centred by the rule below), RGB565, written **in `lv_color_t` memory layout** (this project has `CONFIG_LV_COLOR_16_SWAP=y`, and green is 6 bits: `b0 = (g>>5)&7 | ((r>>3)&31)<<3`, `b1 = (b>>3)&31 | ((g>>2)&7)<<5`)
+- Images are **scaled to fit the round screen** (the panel is a 360×360 circle, so the four corners are physically cut away): `k = 360 / sqrt(w² + h²)`, making the image diagonal equal the screen diameter so its corners land exactly on the circle, centred with black padding. A square image caps out at 254×254. Filling 360×360 instead crops a large chunk of every corner, regardless of the resolution you upload
+- Never takes LVGL's zoom transform path, which renders nothing (black screen) for raw565 on this hardware
 - A 4×4 Bayer dither breaks up 16-bit banding
 
 After the change, flips went from 1–2 s to **18–233 ms** (mostly 60–190 ms), with zero decode on the device.
 
-GIFs are still limited to 16-bit colour, but are **never decoded on the device at runtime**: after upload the badge converts each GIF into its own `.banim` (every frame pre-scaled to 360×360 RGB565, stored as consecutive frames). Playback just swaps a pointer inside PSRAM — zero decoding.
+GIFs are still limited to 16-bit colour, but are **never decoded on the device at runtime**: after upload the badge converts each GIF into its own `.banim` (every frame pre-scaled to the round-screen fit above, RGB565, stored as consecutive frames). Playback just swaps a pointer inside PSRAM — zero decoding.
 
-Why this is required (measured on the real device): LVGL's `lv_gif` decodes LZW per frame *on the LVGL thread*. A 540×569 / 20-frame GIF cost **397 ms per frame** (`lvgl jank: gap=400ms self=397ms`), saturating the UI thread. That single cause produced three symptoms at once: roughly 2 fps playback, dead top/bottom gestures, and a stalled slideshow. With `.banim` each frame is one full-screen redraw (~15 ms), and the size is normalised to a 360×360 canvas at upload time (aspect-preserving contain + black bars), so nothing is cropped.
+`POST /upload` of a `.gif` shows nothing at first: the badge converts it in the background (`CONVERTING ANIMATION...` on screen), then swaps it in and deletes the source `.gif`. Expect a few seconds before it animates; in exchange playback is smooth.
+
+Why this is required (measured on the real device): LVGL's `lv_gif` decodes LZW per frame *on the LVGL thread*. A 540×569 / 20-frame GIF cost **397 ms per frame** (`lvgl jank: gap=400ms self=397ms`), saturating the UI thread. That single cause produced three symptoms at once: roughly 2 fps playback, dead top/bottom gestures, and a stalled slideshow. With `.banim` each frame is one full-screen redraw (~15 ms) and jank logs stay at zero lines during playback.
+
+Conversion runs in a background task. Writing FAT on this flash measures ~70 KB/s, hence:
+
+- Frames are stored at the **round-screen fit size** (not a 360×360 canvas): a square image becomes 254×254 = 129 KB per frame; a 6-frame, 120 ms GIF took **11.5 s** to convert on the real device
+- Frame cap **10** (about 1.3–2.6 MB): flash writes disable the cache, and more than that becomes visibly laggy
+- Looping GIFs are truncated at their real frame count (gifdec keeps emitting frames for a loop, so capping alone stored a 6-frame GIF as 10 frames)
+
+A static `.bin` is read once into a PSRAM buffer (`heap_caps_malloc(..., MALLOC_CAP_SPIRAM)`) instead of letting LVGL's file decoder re-read 259 KB on every redraw — that cost 200 ms+ per repaint and held the FatFs lock, starving uploads.
+
+Web thumbnails use `GET /thumb?name=`: the device reads frame 0, scales it to 132×132 and encodes a JPEG with jpegenc (~4 KB / 0.4 s), instead of downloading the whole file (a large animation is 2.5 MB, which a single-threaded httpd can only serve by blocking everything else).
 
 Conversion runs in a **background task** (~2 s, screen shows `CONVERTING ANIMATION...`), and the original `.gif` is deleted on success. Frames are capped at 10 (2.6 MB): writing flash disables the instruction cache, and more than that becomes noticeable.
 

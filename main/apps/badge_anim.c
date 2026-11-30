@@ -187,6 +187,54 @@ static bool gif_scan(const char *fs_path, gif_meta_t *m)
  * GIF → .banim 转换
  * ========================================================================= */
 
+/* 计算「整幅图都落在圆屏内」的等比缩放尺寸。
+ *
+ * 这块屏是直径 360 的**圆形**显示区（见 sdgoods_ui.h: 四角会被圆边切掉）。
+ * 把图铺满 360x360 方形画布，四个角就在圆外，真机看到的就是「图被切得很厉害」。
+ * 唯一能保证一点都不被切的贴合方式是让图的四个角落在圆上：
+ *     (sw/2)^2 + (sh/2)^2 = R^2,   sw/sh = 源图宽高比 a
+ * 解得  sh = 2R / sqrt(a^2 + 1),  sw = a * sh
+ * 方形图因此最大只能到 254x254（2*180/sqrt(2)），宽图按同一公式收缩。
+ * 返回内容区尺寸；画布仍是 360x360，四周留黑。 */
+void badge_anim_fit_circle(int src_w, int src_h, int *out_w, int *out_h)
+{
+    if (src_w <= 0 || src_h <= 0) {
+        *out_w = 0;
+        *out_h = 0;
+        return;
+    }
+    /* 用定点数避免依赖 libm 的 double（本文件不需要浮点）。 */
+    const uint32_t a2 = ((uint32_t)src_w * (uint32_t)src_w) + ((uint32_t)src_h * (uint32_t)src_h);
+    /* sh = 2R * src_h / sqrt(a2)  ... 等价于 sh = 2R*src_h/sqrt(w^2+h^2) */
+    const uint32_t diameter = 2u * BADGE_ANIM_RADIUS;
+    /* 手工开方够用：只需要 1 像素精度 */
+    uint32_t root = 0;
+    while ((root + 1u) * (root + 1u) <= a2) {
+        root++;
+    }
+    if (root == 0) {
+        *out_w = 0;
+        *out_h = 0;
+        return;
+    }
+    uint32_t w = (uint32_t)(((uint64_t)diameter * (uint32_t)src_w) / root);
+    uint32_t h = (uint32_t)(((uint64_t)diameter * (uint32_t)src_h) / root);
+    if (w < 1u) {
+        w = 1u;
+    }
+    if (h < 1u) {
+        h = 1u;
+    }
+    if (w > BADGE_ANIM_W) {
+        w = BADGE_ANIM_W;
+    }
+    if (h > BADGE_ANIM_H) {
+        h = BADGE_ANIM_H;
+    }
+    *out_w = (int)w;
+    *out_h = (int)h;
+}
+
 esp_err_t badge_anim_convert_gif(const char *gif_fs_path, const char *gif_lv_path, const char *out_name)
 {
     if (!gif_fs_path || !gif_lv_path || !out_name) {
@@ -214,7 +262,20 @@ esp_err_t badge_anim_convert_gif(const char *gif_fs_path, const char *gif_lv_pat
         ESP_LOGW(TAG, "gif too long (%d frames): keep every %dth frame", meta.count, stride);
     }
 
-    const size_t fb = (size_t)BADGE_ANIM_W * BADGE_ANIM_H * 2u;
+    /* 帧尺寸直接按「贴合圆屏」的尺寸存，**不存 360x360 画布**。
+     * 为什么：这块 flash 上写 FAT 实测只有 ~70 KB/s（写 259204 B 要 3.5 秒，
+     * 日志 badge_store: saved ... (259204 bytes)），2.6 MB 的动图要 37 秒 ——
+     * 用户传完一个 GIF 要盯着 CONVERTING 半分钟，这就是「传个 GIF 好卡」的真因。
+     * 方形图贴合圆屏后是 254x254（129 KB/帧），直接省掉一半写入。
+     * 播放侧只按头的 w/h 居中贴（lv_obj_center），不缩放，所以小画布照样居中对齐。 */
+    int fit_w = 0;
+    int fit_h = 0;
+    badge_anim_fit_circle(gif->width, gif->height, &fit_w, &fit_h);
+    if (fit_w < 1 || fit_h < 1) {
+        fit_w = BADGE_ANIM_W;
+        fit_h = BADGE_ANIM_H;
+    }
+    const size_t fb = (size_t)fit_w * (size_t)fit_h * 2u;
     const size_t src_bytes = (size_t)gif->width * gif->height * 2u;
 
     /* 只留一帧的工作缓冲（259 KB）+ gif 自己的画布。
@@ -256,8 +317,8 @@ esp_err_t badge_anim_convert_gif(const char *gif_fs_path, const char *gif_lv_pat
     memcpy(h.magic, "BANM", 4);
     h.version = 1;
     h.reserved = 0;
-    h.width = BADGE_ANIM_W;
-    h.height = BADGE_ANIM_H;
+    h.width = (uint16_t)fit_w;
+    h.height = (uint16_t)fit_h;
     h.delay_ms = 100;
     h.frames = 0;
     bool ok = fwrite(&h, 1, sizeof(h), f) == sizeof(h);
@@ -266,7 +327,11 @@ esp_err_t badge_anim_convert_gif(const char *gif_fs_path, const char *gif_lv_pat
     uint32_t delay_sum = 0;
     int idx = 0;
     const int64_t t0 = esp_timer_get_time();
-    while (ok && kept < BADGE_ANIM_MAX_FRAMES) {
+    /* ⚠️ 必须用 meta.count 封顶，不能只靠 BADGE_ANIM_MAX_FRAMES。
+     * gifdec 对循环 GIF 会一直返回帧（播完自动回第 0 帧），只按 10 帧截断的话，
+     * 一个 6 帧的 GIF 会被存成 10 帧 —— 后半段是重复内容，白占 flash 和转换时间
+     * （真机实测：6 帧的 GIF 存了 10 帧、写了 1.26MB、转换 18.8 秒）。 */
+    while (ok && kept < BADGE_ANIM_MAX_FRAMES && idx < meta.count) {
         const int has = gd_get_frame(gif);
         if (has <= 0) {
             break;
@@ -276,26 +341,14 @@ esp_err_t badge_anim_convert_gif(const char *gif_fs_path, const char *gif_lv_pat
         if (idx % stride == 0) {
             delay_sum += this_delay;
 
-            /* contain：等比缩到 360x360 内、居中，空出来的填黑 */
-            uint32_t dw = (uint32_t)(((uint64_t)gif->width * BADGE_ANIM_W) / gif->height);
-            uint32_t dh = BADGE_ANIM_H;
-            if (dw > BADGE_ANIM_W) {
-                dw = BADGE_ANIM_W;
-                dh = (uint32_t)(((uint64_t)gif->height * BADGE_ANIM_H) / gif->width);
-            }
-            if (dw < 1) {
-                dw = 1;
-            }
-            if (dh < 1) {
-                dh = 1;
-            }
-            const uint32_t offx = (BADGE_ANIM_W - dw) / 2u;
-            const uint32_t offy = (BADGE_ANIM_H - dh) / 2u;
-            memset(out, 0, fb);
+            /* 缩到贴合圆屏的尺寸（整幅图落进圆内，四角不碰圆边）。
+             * 画布就是 fit_w x fit_h，没有黑边 —— 播放时居中贴，四周本来就是黑的。 */
+            const uint32_t dw = (uint32_t)fit_w;
+            const uint32_t dh = (uint32_t)fit_h;
             for (uint32_t y = 0; y < dh; y++) {
                 const uint32_t sy = (uint32_t)(((uint64_t)y * gif->height) / dh);
                 const uint8_t *srow = tmp + (size_t)sy * gif->width * 2u;
-                uint8_t *drow = out + ((size_t)(y + offy) * BADGE_ANIM_W + offx) * 2u;
+                uint8_t *drow = out + (size_t)y * dw * 2u;
                 for (uint32_t x = 0; x < dw; x++) {
                     const uint32_t sx = (uint32_t)(((uint64_t)x * gif->width) / dw);
                     drow[x * 2u] = srow[sx * 2u];
