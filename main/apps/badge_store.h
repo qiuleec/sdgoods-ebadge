@@ -27,23 +27,31 @@
  *    ESP_ERR_NOT_FOUND，界面应显示「本固件没有存储分区」，而不是崩。 */
 
 #define BADGE_MAX_FILES   32
-#define BADGE_NAME_MAX    40
+#define BADGE_NAME_MAX    65
+#define BADGE_PATH_MAX    164
 #define BADGE_MAX_BYTES   (4u * 1024u * 1024u)   /* 单个文件上限 4 MB（appdata 共 16 MB） */
 
 esp_err_t badge_store_init(void);
 bool      badge_store_ready(void);
 
-/* 重新扫描目录（上传/删除后调用）。返回文件数。 */
+typedef struct {
+    char name[BADGE_NAME_MAX];
+    bool gif;
+    bool anim;
+    bool bad;
+} badge_file_t;
+
+/* Scan into caller-owned storage. Only the UI updates its playback list. */
+int badge_store_scan(badge_file_t files[BADGE_MAX_FILES]);
 int badge_store_rescan(void);
 int badge_store_count(void);
+bool badge_store_file_path(const char *name, char path[BADGE_PATH_MAX]);
 
 /* 第 idx 个文件的 LVGL 路径（"S:/appdata/.../badge/x.png"）与裸文件名。 */
 const char *badge_store_path(int idx);
 /* 裸文件系统路径 "/appdata/<app_id>/badge/<file>"（给 fopen 用；上面那个是给 LVGL 的 "S:/..."）。 */
 const char *badge_store_fs_path(int idx);
 const char *badge_store_name(int idx);
-/* 本 app 的媒体目录（裸路径 /appdata/<app_id>/badge，无尾斜杠）。转换动图时要拼输出路径。 */
-const char *badge_store_dir(void);
 bool        badge_store_is_gif(int idx);
 /* .banim：上传时把 GIF 预渲染成 360x360 RGB565 连续帧，播放零解码（见 badge_anim.h）。 */
 bool        badge_store_is_anim(int idx);
@@ -58,6 +66,7 @@ esp_err_t badge_store_save(const char *name, const uint8_t *data, size_t len);
 
 /* 删除一个文件。 */
 esp_err_t badge_store_delete(const char *name);
+esp_err_t badge_store_commit_animation(const char *source, const char *tmp, const char *final);
 
 /* 追加写入用：打开 → 写 → 关闭。上传大文件时按块写，避免整块占内存。 */
 typedef struct badge_writer badge_writer_t;

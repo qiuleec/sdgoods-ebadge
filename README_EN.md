@@ -83,13 +83,13 @@ Every `lv_img_set_src()` decodes the whole PNG **on the LVGL thread**. A 360×36
 
 - 4-byte header: `cf | w << 10 | h << 21`, with `cf = 4` (`LV_IMG_CF_TRUE_COLOR`)
 - Pixels: a 360×360 canvas (content scaled and centred by the rule below), RGB565, written **in `lv_color_t` memory layout** (this project has `CONFIG_LV_COLOR_16_SWAP=y`, and green is 6 bits: `b0 = (g>>5)&7 | ((r>>3)&31)<<3`, `b1 = (b>>3)&31 | ((g>>2)&7)<<5`)
-- Images are **scaled to fit the round screen** (the panel is a 360×360 circle, so the four corners are physically cut away): `k = 360 / sqrt(w² + h²)`, making the image diagonal equal the screen diameter so its corners land exactly on the circle, centred with black padding. A square image caps out at 254×254. Filling 360×360 instead crops a large chunk of every corner, regardless of the resolution you upload
+- Images **fill the round screen**. The browser takes a centered square crop and scales it to 360×360. The round panel clips the corners
 - Never takes LVGL's zoom transform path, which renders nothing (black screen) for raw565 on this hardware
 - A 4×4 Bayer dither breaks up 16-bit banding
 
 After the change, flips went from 1–2 s to **18–233 ms** (mostly 60–190 ms), with zero decode on the device.
 
-GIFs are still limited to 16-bit colour, but are **never decoded on the device at runtime**: after upload the badge converts each GIF into its own `.banim` (every frame pre-scaled to the round-screen fit above, RGB565, stored as consecutive frames). Playback just swaps a pointer inside PSRAM — zero decoding.
+After upload, the badge converts GIFs to `.banim`. It crops and scales each frame to 360×360 and stores the frames in RGB565. Playback reads the frames from PSRAM.
 
 `POST /upload` of a `.gif` shows nothing at first: the badge converts it in the background (`CONVERTING ANIMATION...` on screen), then swaps it in and deletes the source `.gif`. Expect a few seconds before it animates; in exchange playback is smooth.
 
@@ -97,7 +97,7 @@ Why this is required (measured on the real device): LVGL's `lv_gif` decodes LZW 
 
 Conversion runs in a background task. Writing FAT on this flash measures ~70 KB/s, hence:
 
-- Frames are stored at the **round-screen fit size** (not a 360×360 canvas): a square image becomes 254×254 = 129 KB per frame; a 6-frame, 120 ms GIF took **11.5 s** to convert on the real device
+- Each frame takes about 253 KiB. Conversion time depends on the source dimensions and frame count
 - Frame cap **10** (about 1.3–2.6 MB): flash writes disable the cache, and more than that becomes visibly laggy
 - Looping GIFs are truncated at their real frame count (gifdec keeps emitting frames for a loop, so capping alone stored a 6-frame GIF as 10 frames)
 

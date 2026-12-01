@@ -27,16 +27,19 @@
 #include "badge_store.h"
 
 #include <dirent.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include "esp_app_desc.h"   /* esp_app_get_description：取本工程 project_name 当 app_id */
 #include "esp_log.h"
-#include "esp_random.h"
 #include "esp_timer.h"
 #include "esp_vfs_fat.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "lvgl.h"
 #include "nvs.h"
 
@@ -67,17 +70,10 @@ static bool     s_ready;
 static int      s_interval = 5;
 static uint32_t s_seq;              /* 下一个文件序号，从 NVS 恢复 */
 
-typedef struct {
-    char name[BADGE_NAME_MAX];    /* 裸文件名（含扩展名） */
-    char path[176];               /* LVGL 路径 S:/appdata/.../badge/xxx.png */
-    char fspath[176];             /* 裸路径 /appdata/.../badge/xxx.png（fopen 用） */
-    bool gif;                     /* 老式在线解码 GIF（正常情况下上传后会被转成 .banim） */
-    bool anim;                    /* .banim：预渲染动图，播放时零解码 */
-    bool bad;                     /* .bin 头/长度不合格（历史截断文件）：轮播跳过，网页标红可删 */
-} badge_file_t;
-
 static badge_file_t s_files[BADGE_MAX_FILES];
 static int          s_count;
+static StaticSemaphore_t s_mutation_mutex;
+static SemaphoreHandle_t s_mutation_lock;
 
 /* ===========================================================================
  * LVGL 文件驱动（字母 S）
@@ -204,40 +200,17 @@ static void fs_drv_register_once(void)
  * 文件名规整：只收 [A-Za-z0-9._-]，防止路径穿越 / 非法字符进 FAT
  * ========================================================================= */
 
-static void sanitize_name(const char *in, char *out, size_t out_len)
+static bool safe_name_char(unsigned char c)
 {
-    size_t o = 0;
-    if (!in) {
-        in = "";
-    }
-    const char *base = in;
-    for (const char *p = in; *p; p++) {
-        if (*p == (char)0x2F) {            /* 斜杠：只保留最后一段 */
-            base = p + 1;
-        }
-    }
-    for (const char *p = base; *p && o + 1 < out_len; p++) {
-        const char c = *p;
-        const bool ok = (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) ||
-                        (c >= 0x30 && c <= 0x39) || c == (char)0x2E ||
-                        c == (char)0x5F || c == (char)0x2D;
-        if (ok) {
-            out[o++] = c;
-        } else if (c == (char)0x20) {
-            out[o++] = (char)0x5F;         /* 空格 -> 下划线 */
-        }
-    }
-    out[o] = 0;
-    if (o == 0) {
-        snprintf(out, out_len, "badge_%lu", (unsigned long)(esp_random() % 100000u));
-    }
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+           (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
 }
 
 static bool has_ext(const char *name, const char *ext)
 {
     const size_t n = strlen(name);
     const size_t e = strlen(ext);
-    if (n <= e || n < e) {
+    if (n < e) {
         return false;
     }
     for (size_t i = 0; i < e; i++) {
@@ -305,80 +278,96 @@ static bool is_supported(const char *name)
      *          设备端 lv_img_set_src 直接按行读文件 —— 翻页从 1.2 秒降到 ~1ms。
      * .jpg/.jpeg 仍然不收：CONFIG_LV_USE_SJPG 未开且 lv_sjpg 只认 .sjpg 分片格式，
      * 曾经收过，用户传 .jpeg 后界面全黑（对象在、解不出像素）。 */
-    return has_ext(name, "bin") || has_ext(name, "png") || has_ext(name, "gif") || has_ext(name, "banim");
+    return has_ext(name, ".bin") || has_ext(name, ".png") ||
+           has_ext(name, ".gif") || has_ext(name, BADGE_ANIM_EXT);
+}
+
+bool badge_store_file_path(const char *name, char path[BADGE_PATH_MAX])
+{
+    if (!s_ready || !name || name[0] == '.' || strlen(name) >= BADGE_NAME_MAX ||
+        !is_supported(name)) {
+        return false;
+    }
+    for (const char *p = name; *p; p++) {
+        if (!safe_name_char((unsigned char)*p)) {
+            return false;
+        }
+    }
+    snprintf(path, BADGE_PATH_MAX, "%s/%s", s_dir, name);
+    return true;
 }
 
 /* ===========================================================================
  * 目录扫描
  * ========================================================================= */
 
-int badge_store_rescan(void)
+int badge_store_scan(badge_file_t files[BADGE_MAX_FILES])
 {
-    s_count = 0;
     if (!s_ready) {
         return 0;
     }
+    xSemaphoreTake(s_mutation_lock, portMAX_DELAY);
     DIR *d = opendir(s_dir);
     if (!d) {
+        xSemaphoreGive(s_mutation_lock);
         ESP_LOGW(TAG, "opendir(%s) failed", s_dir);
         return 0;
     }
+    int count = 0;
     struct dirent *e;
-    while ((e = readdir(d)) != NULL && s_count < BADGE_MAX_FILES) {
-        if (e->d_name[0] == (char)0x2E) {
+    while (count < BADGE_MAX_FILES && (e = readdir(d)) != NULL) {
+        char full[BADGE_PATH_MAX];
+        if (!badge_store_file_path(e->d_name, full)) {
             continue;
         }
-        if (!is_supported(e->d_name)) {
-            continue;
-        }
-        char full[160];
-        snprintf(full, sizeof(full), "%.95s/%.39s", s_dir, e->d_name);
         struct stat st;
         if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) {
             continue;
         }
-        badge_file_t *f = &s_files[s_count];
+        badge_file_t *f = &files[count];
         strlcpy(f->name, e->d_name, sizeof(f->name));
-        /* 精度限定：编译器要能证明不会截断（-Werror=format-truncation），
-         * 同时 s_dir ≤ 95 / d_name ≤ 39 也是本模块的真实上界（见 BADGE_NAME_MAX）。 */
-        snprintf(f->path, sizeof(f->path), "%c:%.95s/%.39s", FS_LETTER, s_dir, e->d_name);
-        snprintf(f->fspath, sizeof(f->fspath), "%.95s/%.39s", s_dir, e->d_name);
-        f->gif = has_ext(e->d_name, "gif");
-        f->anim = has_ext(e->d_name, "banim");
+        f->gif = has_ext(e->d_name, ".gif");
+        f->anim = has_ext(e->d_name, BADGE_ANIM_EXT);
         /* .bin 必须自校验：真机上出现过「头写 360x360、实际只存了 4096 字节」的
          * 截断文件，LVGL 读不满像素就整屏白底 "No data"。坏文件留在目录里
          * （让用户在网页上能看到并删掉），但轮播要跳过它。 */
         f->bad = false;
-        if (has_ext(e->d_name, "bin")) {
+        if (has_ext(e->d_name, ".bin")) {
             uint32_t bw = 0, bh = 0;
-            if (!bin_header_ok(f->fspath, (size_t)st.st_size, &bw, &bh)) {
+            if (!bin_header_ok(full, (size_t)st.st_size, &bw, &bh)) {
                 f->bad = true;
                 ESP_LOGW(TAG, "bad bin (truncated/bad header): %s (%u bytes)",
                          e->d_name, (unsigned)st.st_size);
             }
         } else if (f->anim) {
             uint16_t aw = 0, ah = 0, af = 0;
-            if (!badge_anim_header_ok(f->fspath, (size_t)st.st_size, &aw, &ah, &af)) {
+            if (!badge_anim_header_ok(full, (size_t)st.st_size, &aw, &ah, &af)) {
                 f->bad = true;
                 ESP_LOGW(TAG, "bad banim (truncated/bad header): %s (%u bytes)",
                          e->d_name, (unsigned)st.st_size);
             }
         }
-        s_count++;
+        count++;
     }
     closedir(d);
+    xSemaphoreGive(s_mutation_lock);
 
     /* 按文件名排序：上传时写 <时间戳>_<原名>，于是天然按上传顺序轮播 */
-    for (int i = 0; i < s_count; i++) {
-        for (int j = i + 1; j < s_count; j++) {
-            if (strcmp(s_files[i].name, s_files[j].name) > 0) {
-                badge_file_t t = s_files[i];
-                s_files[i] = s_files[j];
-                s_files[j] = t;
+    for (int i = 0; i < count; i++) {
+        for (int j = i + 1; j < count; j++) {
+            if (strcmp(files[i].name, files[j].name) > 0) {
+                badge_file_t t = files[i];
+                files[i] = files[j];
+                files[j] = t;
             }
         }
     }
-    ESP_LOGI(TAG, "rescan: %d image(s) in %s", s_count, s_dir);
+    return count;
+}
+
+int badge_store_rescan(void)
+{
+    s_count = badge_store_scan(s_files);
     return s_count;
 }
 
@@ -389,17 +378,16 @@ int badge_store_count(void)
 
 const char *badge_store_path(int idx)
 {
-    return (idx >= 0 && idx < s_count) ? s_files[idx].path : NULL;
+    static char path[BADGE_PATH_MAX + 2];
+    path[0] = FS_LETTER;
+    path[1] = ':';
+    return badge_store_file_path(badge_store_name(idx), path + 2) ? path : NULL;
 }
 
 const char *badge_store_fs_path(int idx)
 {
-    return (idx >= 0 && idx < s_count) ? s_files[idx].fspath : NULL;
-}
-
-const char *badge_store_dir(void)
-{
-    return s_ready ? s_dir : NULL;
+    static char path[BADGE_PATH_MAX];
+    return badge_store_file_path(badge_store_name(idx), path) ? path : NULL;
 }
 
 const char *badge_store_name(int idx)
@@ -506,19 +494,32 @@ static void badge_store_sync_seq(void)
 
 struct badge_writer {
     FILE    *fp;
-    char     final_path[176];
-    char     tmp_path[184];
+    char     final_path[BADGE_PATH_MAX];
+    char     tmp_path[BADGE_PATH_MAX + sizeof(".part")];
     size_t   written;
     bool     ok;
 };
 
 badge_writer_t *badge_store_writer_open(const char *name)
 {
-    if (!s_ready) {
+    if (!s_ready || !name || !is_supported(name)) {
         return NULL;
     }
-    char safe[BADGE_NAME_MAX];
-    sanitize_name(name, safe, sizeof(safe));
+    const char *base = strrchr(name, '/');
+    base = base ? base + 1 : name;
+    const char *ext = strrchr(base, '.');
+    if (!ext) {
+        return NULL;
+    }
+    /* Reserve room on FAT for the sequence prefix and a converted .banim.part. */
+    char stem[BADGE_NAME_MAX - sizeof("0000000000_") - sizeof(".banim.part") + 1];
+    size_t stem_len = 0;
+    for (const char *p = base; p < ext && stem_len + 1 < sizeof(stem); p++) {
+        if (safe_name_char((unsigned char)*p) || *p == ' ') {
+            stem[stem_len++] = *p == ' ' ? '_' : *p;
+        }
+    }
+    stem[stem_len] = 0;
 
     badge_writer_t *w = calloc(1, sizeof(*w));
     if (!w) {
@@ -532,9 +533,14 @@ badge_writer_t *badge_store_writer_open(const char *name)
      *      （36_）之前，新图永远排在旧图后面（真机实测：刚传的 GIF 显示成 3/3 而不是 4/4）。
      * 所以序号必须存 NVS，且开新文件时就地把 s_seq 往前推。 */
     const uint32_t seq = badge_store_next_seq();
-    snprintf(w->final_path, sizeof(w->final_path), "%.95s/%010lu_%.39s", s_dir,
-             (unsigned long)seq, safe);
-    snprintf(w->tmp_path, sizeof(w->tmp_path), "%.175s.part", w->final_path);
+    char stored_name[BADGE_NAME_MAX];
+    snprintf(stored_name, sizeof(stored_name), "%010lu_%s%.6s", (unsigned long)seq,
+             stem_len ? stem : "image", ext);
+    if (!badge_store_file_path(stored_name, w->final_path)) {
+        free(w);
+        return NULL;
+    }
+    snprintf(w->tmp_path, sizeof(w->tmp_path), "%s.part", w->final_path);
 
     w->fp = fopen(w->tmp_path, "wb");
     if (!w->fp) {
@@ -594,7 +600,7 @@ esp_err_t badge_store_writer_close(badge_writer_t *w, bool keep)
          * 真机踩过：文件头写着 360x360，实际只写进 4096 字节，改名成功、日志还打
          * "saved"，然后屏幕上是一整块白底 "No data" —— 用户只会说「应用坏了」。
          * 这里宁可判失败（删临时文件、回 500），也不要留一个坏文件在目录里。 */
-        if (has_ext(w->final_path, "bin")) {
+        if (has_ext(w->final_path, ".bin")) {
             uint32_t bw = 0, bh = 0;
             if (!bin_header_ok(w->tmp_path, w->written, &bw, &bh)) {
                 ESP_LOGE(TAG, "reject bad bin: %s (%u bytes, header %ux%u)",
@@ -604,8 +610,10 @@ esp_err_t badge_store_writer_close(badge_writer_t *w, bool keep)
                 return ESP_ERR_INVALID_SIZE;
             }
         }
-        remove(w->final_path);
-        if (rename(w->tmp_path, w->final_path) != 0) {
+        xSemaphoreTake(s_mutation_lock, portMAX_DELAY);
+        const int renamed = rename(w->tmp_path, w->final_path);
+        xSemaphoreGive(s_mutation_lock);
+        if (renamed != 0) {
             remove(w->tmp_path);
             err = ESP_FAIL;
         } else {
@@ -613,9 +621,6 @@ esp_err_t badge_store_writer_close(badge_writer_t *w, bool keep)
         }
     }
     free(w);
-    if (err == ESP_OK && keep) {
-        badge_store_rescan();
-    }
     return err;
 }
 
@@ -632,16 +637,47 @@ esp_err_t badge_store_save(const char *name, const uint8_t *data, size_t len)
 
 esp_err_t badge_store_delete(const char *name)
 {
-    if (!s_ready || !name) {
-        return ESP_ERR_INVALID_STATE;
+    char full[BADGE_PATH_MAX];
+    if (!badge_store_file_path(name, full)) {
+        return ESP_ERR_INVALID_ARG;
     }
-    char safe[BADGE_NAME_MAX];
-    sanitize_name(name, safe, sizeof(safe));
-    char full[160];
-    snprintf(full, sizeof(full), "%.95s/%.39s", s_dir, safe);
-    const int rc = remove(full);
-    badge_store_rescan();
-    return rc == 0 ? ESP_OK : ESP_ERR_NOT_FOUND;
+    xSemaphoreTake(s_mutation_lock, portMAX_DELAY);
+    int rc = unlink(full);
+    if (rc != 0 && errno == ENOENT && has_ext(name, ".gif")) {
+        /* The browser may still hold the name from before conversion completed. */
+        char *ext = strrchr(full, '.');
+        strcpy(ext, BADGE_ANIM_EXT);
+        rc = unlink(full);
+    }
+    const int fs_error = rc == 0 ? 0 : errno;
+    xSemaphoreGive(s_mutation_lock);
+    if (!fs_error) {
+        return ESP_OK;
+    }
+    if (fs_error == ENOENT) {
+        return ESP_ERR_NOT_FOUND;
+    }
+    ESP_LOGW(TAG, "delete %s failed: errno=%d", full, fs_error);
+    return fs_error == EACCES || fs_error == EBUSY ? ESP_ERR_TIMEOUT : ESP_FAIL;
+}
+
+esp_err_t badge_store_commit_animation(const char *source, const char *tmp, const char *final)
+{
+    xSemaphoreTake(s_mutation_lock, portMAX_DELAY);
+    struct stat st;
+    esp_err_t err = ESP_ERR_NOT_FOUND;
+    if (stat(source, &st) == 0) {
+        err = ESP_FAIL;
+        if (rename(tmp, final) == 0) {
+            if (unlink(source) == 0) {
+                err = ESP_OK;
+            } else {
+                unlink(final);
+            }
+        }
+    }
+    xSemaphoreGive(s_mutation_lock);
+    return err;
 }
 
 /* ===========================================================================
@@ -697,6 +733,7 @@ esp_err_t badge_store_init(void)
             return ESP_FAIL;
         }
     }
+    s_mutation_lock = xSemaphoreCreateMutexStatic(&s_mutation_mutex);
     s_ready = true;
 
     nvs_handle_t h;

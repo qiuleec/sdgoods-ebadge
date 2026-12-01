@@ -33,6 +33,7 @@
 
 #include "badge_anim.h"
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -52,7 +53,7 @@
 static const char *TAG = "badge_anim";
 
 /* 转换完成的信号（给 UI 用：UI 线程只会读这一个 bool，不与转换任务抢别的状态）。 */
-static volatile bool s_dirty;
+static atomic_bool s_dirty;
 
 struct badge_anim {
     uint8_t       *buf;        /* frames * W * H * 2（PSRAM） */
@@ -61,7 +62,7 @@ struct badge_anim {
     lv_img_dsc_t  *dsc;        /* frames 个描述符，每帧一个（lv_img_set_src 用） */
     lv_img_header_t hdr;
     int            refs;       /* 打开计数：缓存条目被复用时不重复读盘 */
-    char           path[160];  /* 来自哪个文件（缓存命中判据） */
+    char           path[BADGE_PATH_MAX];
 };
 
 /* 单条目缓存：整份 .banim 是 3.9 MB，从 FAT 读要 0.8 秒。
@@ -187,52 +188,22 @@ static bool gif_scan(const char *fs_path, gif_meta_t *m)
  * GIF → .banim 转换
  * ========================================================================= */
 
-/* 计算「整幅图都落在圆屏内」的等比缩放尺寸。
- *
- * 这块屏是直径 360 的**圆形**显示区（见 sdgoods_ui.h: 四角会被圆边切掉）。
- * 把图铺满 360x360 方形画布，四个角就在圆外，真机看到的就是「图被切得很厉害」。
- * 唯一能保证一点都不被切的贴合方式是让图的四个角落在圆上：
- *     (sw/2)^2 + (sh/2)^2 = R^2,   sw/sh = 源图宽高比 a
- * 解得  sh = 2R / sqrt(a^2 + 1),  sw = a * sh
- * 方形图因此最大只能到 254x254（2*180/sqrt(2)），宽图按同一公式收缩。
- * 返回内容区尺寸；画布仍是 360x360，四周留黑。 */
-void badge_anim_fit_circle(int src_w, int src_h, int *out_w, int *out_h)
+void badge_render_cover(const uint16_t *src, unsigned width, unsigned height,
+                        unsigned stride, uint16_t *dst)
 {
-    if (src_w <= 0 || src_h <= 0) {
-        *out_w = 0;
-        *out_h = 0;
-        return;
+    const unsigned side = width < height ? width : height;
+    const unsigned x0 = (width - side) / 2;
+    const unsigned y0 = (height - side) / 2;
+    uint16_t columns[BADGE_ANIM_W];
+    for (unsigned x = 0; x < BADGE_ANIM_W; x++) {
+        columns[x] = x0 + x * side / BADGE_ANIM_W;
     }
-    /* 用定点数避免依赖 libm 的 double（本文件不需要浮点）。 */
-    const uint32_t a2 = ((uint32_t)src_w * (uint32_t)src_w) + ((uint32_t)src_h * (uint32_t)src_h);
-    /* sh = 2R * src_h / sqrt(a2)  ... 等价于 sh = 2R*src_h/sqrt(w^2+h^2) */
-    const uint32_t diameter = 2u * BADGE_ANIM_RADIUS;
-    /* 手工开方够用：只需要 1 像素精度 */
-    uint32_t root = 0;
-    while ((root + 1u) * (root + 1u) <= a2) {
-        root++;
+    for (unsigned y = 0; y < BADGE_ANIM_H; y++) {
+        const uint16_t *row = src + (size_t)(y0 + y * side / BADGE_ANIM_H) * stride;
+        for (unsigned x = 0; x < BADGE_ANIM_W; x++) {
+            *dst++ = row[columns[x]];
+        }
     }
-    if (root == 0) {
-        *out_w = 0;
-        *out_h = 0;
-        return;
-    }
-    uint32_t w = (uint32_t)(((uint64_t)diameter * (uint32_t)src_w) / root);
-    uint32_t h = (uint32_t)(((uint64_t)diameter * (uint32_t)src_h) / root);
-    if (w < 1u) {
-        w = 1u;
-    }
-    if (h < 1u) {
-        h = 1u;
-    }
-    if (w > BADGE_ANIM_W) {
-        w = BADGE_ANIM_W;
-    }
-    if (h > BADGE_ANIM_H) {
-        h = BADGE_ANIM_H;
-    }
-    *out_w = (int)w;
-    *out_h = (int)h;
 }
 
 esp_err_t badge_anim_convert_gif(const char *gif_fs_path, const char *gif_lv_path, const char *out_name)
@@ -262,20 +233,7 @@ esp_err_t badge_anim_convert_gif(const char *gif_fs_path, const char *gif_lv_pat
         ESP_LOGW(TAG, "gif too long (%d frames): keep every %dth frame", meta.count, stride);
     }
 
-    /* 帧尺寸直接按「贴合圆屏」的尺寸存，**不存 360x360 画布**。
-     * 为什么：这块 flash 上写 FAT 实测只有 ~70 KB/s（写 259204 B 要 3.5 秒，
-     * 日志 badge_store: saved ... (259204 bytes)），2.6 MB 的动图要 37 秒 ——
-     * 用户传完一个 GIF 要盯着 CONVERTING 半分钟，这就是「传个 GIF 好卡」的真因。
-     * 方形图贴合圆屏后是 254x254（129 KB/帧），直接省掉一半写入。
-     * 播放侧只按头的 w/h 居中贴（lv_obj_center），不缩放，所以小画布照样居中对齐。 */
-    int fit_w = 0;
-    int fit_h = 0;
-    badge_anim_fit_circle(gif->width, gif->height, &fit_w, &fit_h);
-    if (fit_w < 1 || fit_h < 1) {
-        fit_w = BADGE_ANIM_W;
-        fit_h = BADGE_ANIM_H;
-    }
-    const size_t fb = (size_t)fit_w * (size_t)fit_h * 2u;
+    const size_t fb = (size_t)BADGE_ANIM_W * BADGE_ANIM_H * 2u;
     const size_t src_bytes = (size_t)gif->width * gif->height * 2u;
 
     /* 只留一帧的工作缓冲（259 KB）+ gif 自己的画布。
@@ -292,17 +250,15 @@ esp_err_t badge_anim_convert_gif(const char *gif_fs_path, const char *gif_lv_pat
         return ESP_ERR_NO_MEM;
     }
 
-    const char *dir = badge_store_dir();
-    if (!dir) {
+    char final_path[BADGE_PATH_MAX];
+    char tmp_path[BADGE_PATH_MAX + sizeof(".part")];
+    if (!badge_store_file_path(out_name, final_path)) {
         free(tmp);
         free(out);
         gd_close_gif(gif);
         return ESP_ERR_INVALID_STATE;
     }
-    char final_path[160];
-    char tmp_path[168];
-    snprintf(final_path, sizeof(final_path), "%.140s/%s", dir, out_name);
-    snprintf(tmp_path, sizeof(tmp_path), "%.164s.part", final_path);
+    snprintf(tmp_path, sizeof(tmp_path), "%s.part", final_path);
 
     FILE *f = fopen(tmp_path, "wb");
     if (!f) {
@@ -317,8 +273,8 @@ esp_err_t badge_anim_convert_gif(const char *gif_fs_path, const char *gif_lv_pat
     memcpy(h.magic, "BANM", 4);
     h.version = 1;
     h.reserved = 0;
-    h.width = (uint16_t)fit_w;
-    h.height = (uint16_t)fit_h;
+    h.width = BADGE_ANIM_W;
+    h.height = BADGE_ANIM_H;
     h.delay_ms = 100;
     h.frames = 0;
     bool ok = fwrite(&h, 1, sizeof(h), f) == sizeof(h);
@@ -336,25 +292,12 @@ esp_err_t badge_anim_convert_gif(const char *gif_fs_path, const char *gif_lv_pat
         if (has <= 0) {
             break;
         }
-        gd_render_frame(gif, tmp);
         const uint32_t this_delay = (uint32_t)gif->gce.delay * 10u;
         if (idx % stride == 0) {
             delay_sum += this_delay;
-
-            /* 缩到贴合圆屏的尺寸（整幅图落进圆内，四角不碰圆边）。
-             * 画布就是 fit_w x fit_h，没有黑边 —— 播放时居中贴，四周本来就是黑的。 */
-            const uint32_t dw = (uint32_t)fit_w;
-            const uint32_t dh = (uint32_t)fit_h;
-            for (uint32_t y = 0; y < dh; y++) {
-                const uint32_t sy = (uint32_t)(((uint64_t)y * gif->height) / dh);
-                const uint8_t *srow = tmp + (size_t)sy * gif->width * 2u;
-                uint8_t *drow = out + (size_t)y * dw * 2u;
-                for (uint32_t x = 0; x < dw; x++) {
-                    const uint32_t sx = (uint32_t)(((uint64_t)x * gif->width) / dw);
-                    drow[x * 2u] = srow[sx * 2u];
-                    drow[x * 2u + 1] = srow[sx * 2u + 1];
-                }
-            }
+            gd_render_frame(gif, tmp);
+            badge_render_cover((const uint16_t *)tmp, gif->width, gif->height,
+                               gif->width, (uint16_t *)out);
             if (fwrite(out, 1, fb, f) != fb) {
                 ok = false;
                 break;
@@ -407,11 +350,10 @@ esp_err_t badge_anim_convert_gif(const char *gif_fs_path, const char *gif_lv_pat
         ESP_LOGE(TAG, "write failed: %s", tmp_path);
         return ESP_FAIL;
     }
-    remove(final_path);
-    if (rename(tmp_path, final_path) != 0) {
+    const esp_err_t err = badge_store_commit_animation(gif_fs_path, tmp_path, final_path);
+    if (err != ESP_OK) {
         remove(tmp_path);
-        ESP_LOGE(TAG, "rename failed: %s", final_path);
-        return ESP_FAIL;
+        return err;
     }
 
     const int64_t dt = (esp_timer_get_time() - t0) / 1000;
@@ -726,10 +668,10 @@ const void *badge_anim_frame(badge_anim_t *a, int idx)
  * 后台转换任务（上传完一个 .gif 就排队转，转完删原图）
  * ========================================================================= */
 
-static volatile bool s_busy;
-static char s_pending_fs[160];
-static char s_pending_lv[176];
-static char s_pending_name[48];
+static atomic_bool s_busy;
+static char s_pending_fs[BADGE_PATH_MAX];
+static char s_pending_lv[BADGE_PATH_MAX + 2];
+static char s_pending_name[BADGE_NAME_MAX];
 
 static void anim_task(void *arg)
 {
@@ -738,16 +680,11 @@ static void anim_task(void *arg)
      * 先还回去，避免 8MB PSRAM 撞上限（撞上就是 malloc 失败 + 转换失败）。 */
     (void)badge_anim_cache_clear_if_idle();
     const esp_err_t err = badge_anim_convert_gif(s_pending_fs, s_pending_lv, s_pending_name);
-    if (err == ESP_OK) {
-        /* 转换成功才删原 GIF：设备上从此没有任何在线解码的动图。 */
-        if (remove(s_pending_fs) == 0) {
-            ESP_LOGI(TAG, "removed source gif: %s", s_pending_fs);
-        }
-    } else {
+    if (err != ESP_OK && err != ESP_ERR_NOT_FOUND) {
         ESP_LOGW(TAG, "convert failed (%s), keep gif as-is", esp_err_to_name(err));
     }
-    s_busy = false;
     s_dirty = true;      /* 让 UI 重新扫描目录 */
+    s_busy = false;
     vTaskDelete(NULL);
 }
 
@@ -774,9 +711,5 @@ bool badge_anim_busy(void)
 
 bool badge_anim_take_dirty(void)
 {
-    if (!s_dirty) {
-        return false;
-    }
-    s_dirty = false;
-    return true;
+    return !s_busy && atomic_exchange(&s_dirty, false);
 }

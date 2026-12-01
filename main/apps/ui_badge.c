@@ -35,7 +35,9 @@
 #include "ui_badge.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "esp_heap_caps.h"   /* heap_caps_malloc：静态图/动图缓冲都放 PSRAM */
 #include "esp_log.h"
@@ -57,10 +59,11 @@ static const char *TAG = "ui_badge";
 
 static lv_obj_t *s_scr;
 static lv_obj_t *s_img;      /* 静态图片 */
-static lv_obj_t *s_gif;      /* 老式在线解码 GIF（兜底：转换失败时才用） */
 static badge_anim_t *s_anim;  /* 预渲染动图播放器（.banim，零解码） */
 static uint32_t s_anim_frame;
 static uint32_t s_anim_last_ms;
+static uint16_t *s_anim_cover;
+static lv_img_dsc_t s_anim_cover_dsc;
 static lv_obj_t *s_hint;     /* 没图时的提示 */
 static lv_obj_t *s_apinfo;   /* 热点开着时显示的 SSID / 网址 */
 static uint32_t   s_apinfo_shown_at; /* 热点提示条开始显示的时刻（0 = 未计时） */
@@ -72,8 +75,7 @@ static char       s_last_sta_ip[20];
 
 static int     s_index;
 static int64_t s_last_switch_us;
-/* 当前这张是还没转好的 .gif：屏上只写 CONVERTING，绝不去 lv_gif 解码它。 */
-static bool s_pending_gif;
+static enum { GIF_NONE, GIF_WAITING, GIF_FAILED } s_gif_status;
 /* 静态 .bin 的像素缓冲：显示前**一次性**读进 PSRAM，之后每帧只是内存取像素。
  *
  * 为什么必须自己读：.bin 是 LVGL 原生格式，走 lv_img_set_src("S:/...") 时由 LVGL
@@ -86,11 +88,9 @@ static bool s_pending_gif;
 static uint8_t     *s_static_buf;
 static lv_img_dsc_t s_static_dsc;
 static char         s_static_path[BADGE_NAME_MAX];
-/* 转失败的那一张（太大 / 内存不够）。记下来别再排队 —— 否则每 2ms 重试一次，
- * 会开一串任务把 PSRAM 吃光（真机踩过：设备假死、HTTP 全超时）。
- * 换一张图/重新上传时清空。 */
-static char s_gif_giveup[BADGE_NAME_MAX];
-static int     s_known_count = -1;
+/* Failed conversions are keyed by stored name so one bad GIF cannot requeue another. */
+static char s_failed_gifs[BADGE_MAX_FILES][BADGE_NAME_MAX];
+static char s_queued_gif[BADGE_NAME_MAX];
 
 static void show_current(void);
 static void next_image(void);
@@ -117,7 +117,6 @@ static void toggle_service(void);
 static bool      s_touch_down;
 static bool      s_gesture_done;   /* 本轮按下已经消费（长按）*/
 static lv_point_t s_down_pt;
-static lv_point_t s_last_pt;
 static uint32_t  s_down_ms;
 static int32_t   s_swipe_dx;
 static int32_t   s_swipe_dy;
@@ -159,6 +158,43 @@ static const char *display_url(void)
         return buf;
     }
     return badge_httpd_url();
+}
+
+static bool gif_failed(const char *name)
+{
+    for (int i = 0; i < BADGE_MAX_FILES; i++) {
+        if (strcmp(s_failed_gifs[i], name) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void mark_gif_failed(const char *name)
+{
+    for (int i = 0; i < BADGE_MAX_FILES; i++) {
+        if (!s_failed_gifs[i][0]) {
+            strlcpy(s_failed_gifs[i], name, sizeof(s_failed_gifs[i]));
+            return;
+        }
+    }
+}
+
+static void forget_removed_gifs(void)
+{
+    const int count = badge_store_count();
+    for (int i = 0; i < BADGE_MAX_FILES; i++) {
+        if (!s_failed_gifs[i][0]) {
+            continue;
+        }
+        int idx = 0;
+        while (idx < count && strcmp(badge_store_name(idx), s_failed_gifs[i]) != 0) {
+            idx++;
+        }
+        if (idx == count) {
+            s_failed_gifs[i][0] = 0;
+        }
+    }
 }
 
 static void update_hint(void)
@@ -204,17 +240,12 @@ static void update_hint(void)
         s_apinfo_dismissed = false;   /* 关热点后清位，下次开再弹 */
     }
 
-    /* 正在把 GIF 转成 .banim：屏幕上明确告诉用户，别让它看着像卡死
-     * （转换要写 2.6MB 到 FAT，写 flash 期间 cache 关闭，画面会冻住约 2 秒）。 */
-    if (badge_anim_busy() || s_pending_gif) {
+    if (s_gif_status != GIF_NONE) {
         lv_obj_clear_flag(s_hint, LV_OBJ_FLAG_HIDDEN);
         lv_obj_move_foreground(s_hint);
-        /* 转换失败且不再重试时要说清楚，否则屏上永远停在 PLEASE WAIT。 */
-        if (s_pending_gif && !badge_anim_busy()) {
-            lv_label_set_text(s_hint, "ANIMATION\nTOO LARGE\n\nUSE A SHORTER GIF");
-        } else {
-            lv_label_set_text(s_hint, "CONVERTING\nANIMATION...\n\nPLEASE WAIT");
-        }
+        lv_label_set_text(s_hint, s_gif_status == GIF_FAILED
+                          ? "ANIMATION FAILED\n\nTRY UPLOADING AGAIN"
+                          : "CONVERTING\nANIMATION...\n\nPLEASE WAIT");
         return;
     }
 
@@ -262,20 +293,24 @@ static void update_hint(void)
  * 显示
  * ========================================================================= */
 
-static void stop_media(void)
+static void detach_media(void)
 {
-    if (s_anim) {
-        badge_anim_close(s_anim);     /* 只减引用：3.9MB 留在缓存里，轮播回来免重读 */
-        s_anim = NULL;
-    }
-    if (s_gif) {
-        lv_obj_del(s_gif);
-        s_gif = NULL;
-    }
     if (s_img) {
         lv_obj_del(s_img);
         s_img = NULL;
     }
+    if (s_anim) {
+        badge_anim_close(s_anim);
+        s_anim = NULL;
+    }
+    s_gif_status = GIF_NONE;
+}
+
+static void stop_media(void)
+{
+    detach_media();
+    free(s_anim_cover);
+    s_anim_cover = NULL;
     if (s_static_buf) {
         free(s_static_buf);
         s_static_buf = NULL;
@@ -283,17 +318,57 @@ static void stop_media(void)
     }
 }
 
-/* 只清屏上的对象，**不动** s_anim / s_static_buf 的缓冲（轮播回来免重读，见 show_current） */
-static void detach_media(void)
+/* Older browser uploads used a black 360x360 canvas around a centered image
+ * fitted to a 360px diagonal. Only trim padding matching that layout. */
+static void legacy_bin_bounds(const uint16_t *pixels, unsigned *width, unsigned *height,
+                              unsigned *left, unsigned *top)
 {
-    if (s_gif) {
-        lv_obj_del(s_gif);
-        s_gif = NULL;
+    unsigned x1 = *width, y1 = *height, x2 = 0, y2 = 0;
+    for (unsigned y = 0; y < *height; y++) {
+        for (unsigned x = 0; x < *width; x++) {
+            if (pixels[y * *width + x]) {
+                if (x < x1) x1 = x;
+                if (x > x2) x2 = x;
+                if (y < y1) y1 = y;
+                y2 = y;
+            }
+        }
     }
-    if (s_img) {
-        lv_obj_del(s_img);
-        s_img = NULL;
+    if (x1 >= x2 || y1 >= y2 || abs((int)(x1 + x2 + 1) - (int)*width) > 4 ||
+        abs((int)(y1 + y2 + 1) - (int)*height) > 4) {
+        return;
     }
+    const unsigned w = x2 - x1 + 1, h = y2 - y1 + 1;
+    const unsigned diagonal_sq = w * w + h * h;
+    if (diagonal_sq >= 352u * 352u && diagonal_sq <= 364u * 364u) {
+        *left = x1;
+        *top = y1;
+        *width = w;
+        *height = h;
+    }
+}
+
+static const lv_img_dsc_t *animation_frame(unsigned index)
+{
+    const lv_img_dsc_t *frame = badge_anim_frame(s_anim, (int)index);
+    if (frame->header.w == BADGE_ANIM_W && frame->header.h == BADGE_ANIM_H) {
+        return frame;
+    }
+    const size_t bytes = BADGE_ANIM_W * BADGE_ANIM_H * sizeof(uint16_t);
+    if (!s_anim_cover) {
+        s_anim_cover = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM);
+        if (!s_anim_cover) {
+            return frame;
+        }
+        s_anim_cover_dsc.header.cf = LV_IMG_CF_TRUE_COLOR;
+        s_anim_cover_dsc.header.w = BADGE_ANIM_W;
+        s_anim_cover_dsc.header.h = BADGE_ANIM_H;
+        s_anim_cover_dsc.data_size = bytes;
+        s_anim_cover_dsc.data = (const uint8_t *)s_anim_cover;
+    }
+    badge_render_cover((const uint16_t *)frame->data, frame->header.w, frame->header.h,
+                       frame->header.w, s_anim_cover);
+    return &s_anim_cover_dsc;
 }
 
 /* 把 .bin 一次性读进 PSRAM，返回 lv_img_dsc_t 指针（数据指针指向 s_static_buf）。
@@ -340,11 +415,31 @@ static const lv_img_dsc_t *load_static_bin(const char *fs_path, const char *name
         s_static_buf = NULL;
         return NULL;
     }
+    unsigned width = w, height = h, left = 0, top = 0;
+    if (w == BADGE_ANIM_W && h == BADGE_ANIM_H && !(v & (1u << 8)) &&
+        strspn(name, "0123456789") == 10 && name[10] == '_') {
+        legacy_bin_bounds((const uint16_t *)s_static_buf, &width, &height, &left, &top);
+    }
+    if (width != BADGE_ANIM_W || height != BADGE_ANIM_H) {
+        uint16_t *cover = heap_caps_malloc(BADGE_ANIM_W * BADGE_ANIM_H * sizeof(*cover),
+                                         MALLOC_CAP_SPIRAM);
+        if (cover) {
+            const uint16_t *src = (const uint16_t *)s_static_buf + (size_t)top * w + left;
+            badge_render_cover(src, width, height, w, cover);
+            free(s_static_buf);
+            s_static_buf = (uint8_t *)cover;
+            width = BADGE_ANIM_W;
+            height = BADGE_ANIM_H;
+        } else {
+            width = w;
+            height = h;
+        }
+    }
     s_static_dsc.header.always_zero = 0;
     s_static_dsc.header.cf = LV_IMG_CF_TRUE_COLOR;
-    s_static_dsc.header.w = (uint32_t)w;
-    s_static_dsc.header.h = (uint32_t)h;
-    s_static_dsc.data_size = (uint32_t)px;
+    s_static_dsc.header.w = width;
+    s_static_dsc.header.h = height;
+    s_static_dsc.data_size = width * height * sizeof(uint16_t);
     s_static_dsc.data = s_static_buf;
     snprintf(s_static_path, sizeof(s_static_path), "%s", name);
     return &s_static_dsc;
@@ -369,7 +464,11 @@ static void show_current(void)
         }
         s_index = idx;
     }
-    s_pending_gif = false;
+    if (badge_store_is_gif(s_index)) {
+        s_gif_status = gif_failed(badge_store_name(s_index)) ? GIF_FAILED : GIF_WAITING;
+        update_hint();
+        return;
+    }
     update_hint();
 
     const char *path = badge_store_path(s_index);
@@ -383,14 +482,10 @@ static void show_current(void)
     if (badge_store_is_anim(s_index)) {
         /* badge_anim_open 内部带缓存：同一张再次打开不读盘（3.9MB 读一次 0.8 秒），
          * 换一张时才真正从 FAT 载入。 */
-        if (s_anim) {
-            badge_anim_close(s_anim);
-            s_anim = NULL;
-        }
         s_anim = badge_anim_open(badge_store_fs_path(s_index));
         if (s_anim && badge_anim_frames(s_anim) > 0) {
             s_img = lv_img_create(s_scr);
-            lv_img_set_src(s_img, badge_anim_frame(s_anim, 0));
+            lv_img_set_src(s_img, animation_frame(0));
             lv_obj_center(s_img);
             s_anim_frame = 0;
             s_anim_last_ms = lv_tick_get();
@@ -407,24 +502,21 @@ static void show_current(void)
         return;
     }
 
-    if (badge_store_is_gif(s_index)) {
-        /* ★ 不再用 lv_gif 播原始 .gif。
-         * 真机实测：lv_gif 每帧在 LVGL 线程里做一次 LZW，360x360 就是
-         * 397ms/帧（日志 lvgl jank gap=400ms self=397ms px=129600/1f）——
-         * 手感上就是「卡死 + 滑动失灵 + 轮播停」，而且它一帧还没解完，
-         * 后台的 .banim 转换就跟它抢 CPU，两件事互相拖。
-         * 现在：新传的 GIF 直接排队转成 .banim，转换期间屏上明确写
-         * CONVERTING，转完（badge_anim_take_dirty）自动换成零解码的动画。
-         * 代价是传完要等几秒才动，换来的是全程 60fps 的手感。 */
-        s_pending_gif = true;
-        update_hint();
-        return;
+    const char *ext = strrchr(path, '.');
+    if (ext && strcasecmp(ext, ".png") == 0) {
+        lv_img_header_t header;
+        if (lv_img_decoder_get_info(path, &header) == LV_RES_OK && header.w && header.h) {
+            s_img = lv_img_create(s_scr);
+            lv_img_set_src(s_img, path);
+            const unsigned side = header.w < header.h ? header.w : header.h;
+            const unsigned zoom = (BADGE_ANIM_W * LV_IMG_ZOOM_NONE + side - 1) / side;
+            lv_img_set_zoom(s_img, zoom > UINT16_MAX ? UINT16_MAX : zoom);
+            lv_obj_center(s_img);
+        }
     } else {
         /* 静态 .bin：自己读进 PSRAM 再用内存 dsc 显示，不走 LVGL 文件解码器。
          * 理由见 s_static_buf 的注释（不缓存 ⇒ 每帧重读整份 + 抢 FatFs 锁卡住上传）。
-         * 浏览器端已把图缩成「四角落在圆上」的尺寸并居中填黑，所以这里**不缩放、
-         * 不 zoom**（zoom 会走 LVGL 8 的 transform 分支，真机对 .bin 画不出来），
-         * 直接居中贴即可。 */
+         * The browser supplies a 360x360 crop. Legacy bitmaps are scaled at load. */
         const lv_img_dsc_t *dsc = load_static_bin(badge_store_fs_path(s_index),
                                                  badge_store_name(s_index));
         if (dsc) {
@@ -469,24 +561,21 @@ static void preload_idle_anim(void)
     }
 }
 
-/* 还有没有人没转完：目录里任何一张 .gif 都应该变成 .banim。
- * 为什么要在每帧兜这一下：用户库里已有的 GIF 是旧固件传的，只靠 /upload 钩子转不掉；
- * 另外转换偶尔会失败（内存不够），留着重试的机会比留一张卡顿的 GIF 好。 */
+/* Start the next stored GIF after opening the library or processing a change. */
 static void queue_pending_gifs(void)
 {
     if (badge_anim_busy() || !badge_store_ready()) {
         return;
     }
-    for (int i = 0; i < badge_store_count(); i++) {
+    const int count = badge_store_count();
+    for (int offset = 0; offset < count; offset++) {
+        const int i = (s_index + offset) % count;
         if (!badge_store_is_gif(i) || badge_store_is_bad(i)) {
             continue;
         }
         const char *fn = badge_store_name(i);
-        if (!fn) {
-            return;
-        }
-        if (s_gif_giveup[0] && strcmp(s_gif_giveup, fn) == 0) {
-            continue;           /* 这张已经转失败过，别再排队（见 s_gif_giveup 注释） */
+        if (gif_failed(fn)) {
+            continue;
         }
         char out_name[BADGE_NAME_MAX];
         snprintf(out_name, sizeof(out_name), "%s", fn);
@@ -494,10 +583,17 @@ static void queue_pending_gifs(void)
         if (dot) {
             *dot = 0;
         }
-        strlcat(out_name, BADGE_ANIM_EXT, sizeof(out_name));
-        if (badge_anim_queue_gif(badge_store_fs_path(i), badge_store_path(i), out_name)) {
+        if (strlcat(out_name, BADGE_ANIM_EXT, sizeof(out_name)) < sizeof(out_name) &&
+            badge_anim_queue_gif(badge_store_fs_path(i), badge_store_path(i), out_name)) {
+            strlcpy(s_queued_gif, fn, sizeof(s_queued_gif));
             ESP_LOGI(TAG, "queued gif conversion: %s", fn);
             return;             /* 一次只转一个（转换任务自己串行） */
+        }
+        mark_gif_failed(fn);
+        ESP_LOGW(TAG, "could not start gif conversion: %s", fn);
+        if (i == s_index) {
+            s_gif_status = GIF_FAILED;
+            update_hint();
         }
     }
 }
@@ -571,7 +667,6 @@ static void gesture_poll(void)
             s_touch_down = true;
             s_gesture_done = false;
             s_down_pt = p;
-            s_last_pt = p;
             s_down_ms = lv_tick_get();
             s_swipe_dx = 0;
             s_swipe_dy = 0;
@@ -582,7 +677,6 @@ static void gesture_poll(void)
         }
         s_swipe_dx = (int32_t)p.x - (int32_t)s_down_pt.x;
         s_swipe_dy = (int32_t)p.y - (int32_t)s_down_pt.y;
-        s_last_pt = p;
         const int32_t adx = s_swipe_dx < 0 ? -s_swipe_dx : s_swipe_dx;
         const int32_t ady = s_swipe_dy < 0 ? -s_swipe_dy : s_swipe_dy;
 
@@ -734,7 +828,6 @@ static void on_menu_exit(void)
         s_scr = NULL;
     }
     s_img = NULL;
-    s_gif = NULL;
     s_hint = NULL;
     s_apinfo = NULL;
     s_touch_down = false;
@@ -796,11 +889,11 @@ void ui_badge_start(void)
 
     s_index = 0;
     s_last_switch_us = esp_timer_get_time();
-    s_known_count = badge_store_count();
     s_touch_down = false;
     s_gesture_done = false;
     show_current();
-    ESP_LOGI(TAG, "start (%d image(s), interval=%ds)", s_known_count, badge_store_interval());
+    ESP_LOGI(TAG, "start (%d image(s), interval=%ds)", badge_store_count(), badge_store_interval());
+    queue_pending_gifs();
 }
 
 void ui_badge_poll(void)
@@ -810,6 +903,9 @@ void ui_badge_poll(void)
     }
 
     gesture_poll();
+    if (!s_scr) {
+        return;
+    }
 
     /* 先把 netif 里的真实 IP 抄进状态机：驱动可能在订阅 Wi-Fi 事件之前
      * 就已经连上网了（设备在启动器里配过网），只靠事件会永远停在 192.168.4.1。 */
@@ -838,57 +934,30 @@ void ui_badge_poll(void)
         }
     }
 
-    /* 手机上传 / 删除后刷新列表。
-     * ⚠️ 判据必须用 s_known_count（上一次**画出来**的数量），不能用「rescan 前后」——
-     *    badge_store_writer_close() 里已经 rescan 过一次，上传成功时这里 before 就已经是新值，
-     *    "after != before" 恒为假 ⇒ 界面停在提示页不刷新（真机踩过：上传成功但屏上没图）。 */
-    /* 后台把 GIF 转成 .banim 完成后要重新扫目录（原 .gif 会被删掉）。 */
-    if (badge_anim_take_dirty()) {
-        badge_store_rescan();
-        const int after = badge_store_count();
-        /* 转换任务结束但当前这张还是 .gif ⇒ 转失败（原 GIF 没被删）。
-         * 记下名字不再重试：不然 queue_pending_gifs 每帧重排队。 */
-        if (s_index >= 0 && s_index < after && badge_store_is_gif(s_index)) {
-            const char *fn = badge_store_name(s_index);
-            if (fn) {
-                snprintf(s_gif_giveup, sizeof(s_gif_giveup), "%s", fn);
-                ESP_LOGW(TAG, "gif conversion failed, not retrying: %s", fn);
+    const unsigned changes = badge_httpd_take_changes();
+    const bool conversion_finished = badge_anim_take_dirty();
+    if (changes || conversion_finished) {
+        const int after = badge_store_rescan();
+        forget_removed_gifs();
+        if (conversion_finished && s_queued_gif[0]) {
+            for (int i = 0; i < after; i++) {
+                if (strcmp(badge_store_name(i), s_queued_gif) == 0) {
+                    mark_gif_failed(s_queued_gif);
+                    ESP_LOGW(TAG, "gif conversion failed: %s", s_queued_gif);
+                    break;
+                }
             }
+            s_queued_gif[0] = 0;
         }
-        ESP_LOGI(TAG, "anim converted: shown=%d now=%d", s_known_count, after);
+        ESP_LOGI(TAG, "list changed: %d image(s)", after);
         if (after <= 0) {
             s_index = 0;
-        } else {
-            /* 转到当前这张动图时，转换会把它从 .gif 换成 .banim（序号不变，排位不变），
-             * 停在原地重画即可；否则会被跳到别的位置。 */
-            if (s_index >= after) {
-                s_index = after - 1;
-            }
-        }
-        show_current();
-        s_known_count = after;
-        s_last_switch_us = esp_timer_get_time();
-    }
-
-    if (badge_httpd_take_dirty()) {
-        badge_store_rescan();
-        const int after = badge_store_count();
-        /* 有新上传/删除 ⇒ 用户换内容了，把「转失败别再试」的记性清掉，
-         * 这样重传同一张 GIF 还能再试一次。 */
-        s_gif_giveup[0] = 0;
-        ESP_LOGI(TAG, "list changed: shown=%d now=%d", s_known_count, after);
-        if (after <= 0) {
-            s_index = 0;
-        } else if (after > s_known_count && s_known_count >= 0) {
-            /* 刚传完就切到刚传的那张（排在最后）：上传完立刻能看到结果，
-             * 不用等轮播转一圈，也不用反复点屏幕。 */
-            s_index = after - 1;
-        } else if (s_index >= after) {
+        } else if ((changes & BADGE_HTTPD_UPLOAD) || s_index >= after) {
             s_index = after - 1;
         }
         show_current();
-        s_known_count = after;
         s_last_switch_us = esp_timer_get_time();
+        queue_pending_gifs();
     }
 
     /* 热点提示条显示 5 秒后自隐：SSID 看一眼就够，之后只留那个金色小圆点 */
@@ -898,7 +967,6 @@ void ui_badge_poll(void)
         s_apinfo_dismissed = true;
     }
 
-    queue_pending_gifs();
     preload_idle_anim();
 
     /* 动图翻帧：只换 lv_img 的 src 指针（像素早就在 PSRAM 里），解码为零。
@@ -911,7 +979,7 @@ void ui_badge_poll(void)
             if (s_anim_frame >= (uint32_t)badge_anim_frames(s_anim)) {
                 s_anim_frame = 0;          /* 循环播放：常驻显示不该停在最后一帧 */
             }
-            lv_img_set_src(s_img, badge_anim_frame(s_anim, (int)s_anim_frame));
+            lv_img_set_src(s_img, animation_frame(s_anim_frame));
         }
     }
 
@@ -920,7 +988,7 @@ void ui_badge_poll(void)
      * 下次转回来重新从第 0 帧播放。 */
     const int n = badge_store_count();
     const int iv = badge_store_interval();
-    if (n > 1 && iv > 0) {
+    if (n > 1 && iv > 0 && !s_touch_down && s_gif_status != GIF_WAITING) {
         if (esp_timer_get_time() - s_last_switch_us >= (int64_t)iv * 1000000) {
             next_image();
         }

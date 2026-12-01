@@ -52,8 +52,8 @@ const char *badge_httpd_sta_ip(void);
  * 早于本应用订阅事件就发完了 —— 只靠事件会永远停在 192.168.4.1。 */
 void        badge_httpd_tick(void);
 
-/* 有没有文件被上传/删除过。UI 每帧取一次，取到 true 表示需要刷新列表。 */
-bool badge_httpd_take_dirty(void);
+enum { BADGE_HTTPD_REFRESH = 1, BADGE_HTTPD_UPLOAD = 2 };
+unsigned badge_httpd_take_changes(void);
 
 /* 保存并连接一台路由器（APSTA：设备热点同时保留）。
  * 网页里配 Wi-Fi 走的就是这条；串口调试命令 'W' 也用它，方便没有手机时验证。

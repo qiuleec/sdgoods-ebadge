@@ -44,9 +44,6 @@
 #define BADGE_ANIM_EXT        ".banim"
 #define BADGE_ANIM_W          360
 #define BADGE_ANIM_H          360
-/* 圆屏几何半径：这块屏是直径 360 的圆形显示区，四角被圆边切掉。
- * 内容必须按「四角落在圆上」来贴合，否则图角会被切（见 badge_anim_fit_circle）。 */
-#define BADGE_ANIM_RADIUS     180
 /* 帧数上限：每帧 360*360*2 = 259200 B。
  * 15 帧 = 3.9MB，播放没问题，但**写盘时**要占 FAT 带宽：ESP32-S3 写 flash 会关掉
  * 指令 cache，实测 3.9MB 写入让 LVGL 线程停 3.85 秒（日志 jank gap=3859ms）。
@@ -77,9 +74,9 @@ esp_err_t badge_anim_convert_gif(const char *gif_fs_path, const char *gif_lv_pat
 /* 校验 .banim 头 + 长度。给 badge_store 扫描时判断坏文件用。 */
 bool badge_anim_header_ok(const char *fs_path, size_t filesz, uint16_t *w, uint16_t *h, uint16_t *frames);
 
-/* 把「整幅都落在圆屏内」的等比尺寸算出来（四角正好落在圆上）。
- * 方形图最大 254x254；宽图/高图按同一公式收缩。 */
-void badge_anim_fit_circle(int src_w, int src_h, int *out_w, int *out_h);
+/* Center-crop an RGB565 image to a square and scale it to the display. */
+void badge_render_cover(const uint16_t *src, unsigned width, unsigned height,
+                        unsigned stride, uint16_t *dst);
 
 /* 后台队列：上传完一个 .gif 就交给它转（转换要几秒，绝不能占 UI 线程）。
  * 转成功会删掉原 .gif 并置 dirty；UI 轮询 badge_anim_take_dirty() 后重新扫目录。 */

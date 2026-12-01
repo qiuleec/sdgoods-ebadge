@@ -34,6 +34,7 @@
 
 #include "badge_httpd.h"
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -73,7 +74,8 @@ enum { STA_IDLE = 0, STA_CONNECTING = 1, STA_CONNECTED = 2, STA_FAILED = 3 };
 
 static httpd_handle_t s_srv;
 static bool           s_running;
-static bool           s_dirty;
+static atomic_uint    s_changes;
+static badge_file_t   s_web_files[BADGE_MAX_FILES];
 static char           s_ssid[33];
 static char           s_url[24] = "http://192.168.4.1/";
 static esp_netif_t   *s_ap_netif;      /* AP netif 只建一次，重复 create 会泄漏 */
@@ -114,12 +116,17 @@ static const char k_html[] =
     ".item{position:relative;aspect-ratio:1;border-radius:10px;overflow:hidden;background:#000}"
     ".item img{width:100%;height:100%;object-fit:cover;display:block}"
     ".item .gif{position:absolute;left:5px;top:5px;background:#000a;color:#e0b64a;font-size:10px;padding:1px 5px;border-radius:4px}"
-    ".item .del{position:absolute;right:4px;top:4px;width:22px;height:22px;line-height:22px;text-align:center;border-radius:11px;background:#000b;color:#fff;font-size:14px}"
+    ".item .del{position:absolute;right:4px;top:4px;width:36px;height:36px;padding:0;border-radius:18px;background:#000c;color:#fff;font-size:22px;line-height:1;cursor:pointer}"
     ".item.bad{outline:2px solid #d0453f;outline-offset:-2px}"
     ".item .warn{position:absolute;left:0;right:0;bottom:0;background:#d0453fcc;color:#fff;font-size:10px;line-height:1.3;padding:3px 4px;text-align:center}"
     ".empty{color:#6a6a72;font-size:13px;padding:8px 0}"
     "select{background:#26262d;color:#f2f2f2;border:0;border-radius:8px;padding:9px 10px;font-size:14px}"
     ".hint{color:#7a7a82;font-size:12px;margin-top:8px;line-height:1.5}"
+    "#delete-panel{background:#26262d;border-radius:10px;padding:12px;margin-bottom:10px}"
+    "#delete-name{font-size:14px;overflow-wrap:anywhere;margin:4px 0 12px}"
+    "#delete-confirm{background:#de5753;color:#180707}"
+    "#delete-status:not(:empty){font-size:13px;margin:0 0 10px}"
+    "#delete-status[data-state=error]{color:#ffa3a0}"
     "</style></head><body>"
     "<h1>电子吧唧</h1>"
     "<div class=\"sub\">连到这台徽章的热点后，在此上传图片或 GIF</div>"
@@ -160,29 +167,66 @@ static const char k_html[] =
     "      <button class=\"ghost\" onclick=\"reload()\">刷新</button>"
     "    </div>"
     "  </div>"
+    "  <div id=\"delete-panel\" hidden>"
+    "    <div>删除这张图片？</div>"
+    "    <div id=\"delete-name\"></div>"
+    "    <div class=\"row\">"
+    "      <button type=\"button\" id=\"delete-confirm\">确认删除</button>"
+    "      <button type=\"button\" class=\"ghost\" id=\"delete-cancel\">取消</button>"
+    "    </div>"
+    "  </div>"
+    "  <div id=\"delete-status\" role=\"status\"></div>"
     "  <div class=\"grid\" id=\"grid\"></div>"
     "  <div class=\"empty\" id=\"empty\">还没有图片</div>"
     "</div>"
     "<script>"
     "var $=function(i){return document.getElementById(i)};"
     "function fmt(b){return b>1048576?(b/1048576).toFixed(1)+\" MB\":Math.round(b/1024)+\" KB\"}"
+    "var deleteName=\"\";"
+    "function deleteStatus(message,state){"
+    "  var el=$(\"delete-status\");el.textContent=message;el.dataset.state=state;"
+    "}"
+    "function chooseDelete(name){"
+    "  if($(\"delete-confirm\").disabled)return;"
+    "  deleteName=name;$(\"delete-name\").textContent=name;$(\"delete-panel\").hidden=false;"
+    "  deleteStatus(\"\",\"\");$(\"delete-panel\").scrollIntoView({block:\"nearest\"});"
+    "}"
+    "$(\"delete-cancel\").onclick=function(){deleteName=\"\";$(\"delete-panel\").hidden=true;deleteStatus(\"\",\"\")};"
+    "$(\"delete-confirm\").onclick=function(){"
+    "  if(!deleteName||this.disabled)return;"
+    "  var confirmButton=this,cancelButton=$(\"delete-cancel\");"
+    "  confirmButton.disabled=cancelButton.disabled=true;deleteStatus(\"正在删除…\",\"pending\");"
+    "  fetch(\"/delete?name=\"+encodeURIComponent(deleteName),{method:\"POST\",cache:\"no-store\"}).then(function(r){"
+    "    if(!r.ok){"
+    "      deleteStatus(r.status===409?\"图片暂时被占用，请稍后重试\":\"删除失败（\"+r.status+\"），请重试\",\"error\");"
+    "      return;"
+    "    }"
+    "    deleteName=\"\";$(\"delete-panel\").hidden=true;deleteStatus(\"已删除图片\",\"success\");reload();"
+    "  }).catch(function(){deleteStatus(\"连接中断，删除状态未知。请重试\",\"error\")}).then(function(){"
+    "    confirmButton.disabled=cancelButton.disabled=false;"
+    "  });"
+    "};"
     "/* 缩略图由**设备**出图：/thumb 直接回一张 132x132 的 JPEG（约 4 KB）。"
     "   以前是前端 fetch /img 拿整份文件（.bin 259 KB、动图 2.5 MB）再逐像素还原，"
     "   而设备 httpd 是单线程的，一张张排队下必然拖死 —— 网页上就永远看不到图。"
     "   仍然排队：一张加载完再取下一张，别给单线程的 httpd 加并发。 */"
-    "var thumbQueue=[],thumbBusy=false;"
+    "var thumbQueue=[],thumbBusy=false,listVersion=0,listKey=null,listTimer;"
     "function pumpThumbs(){"
     "  if(thumbBusy||!thumbQueue.length)return;"
     "  var it=thumbQueue.shift();thumbBusy=true;"
     "  it.im.onload=function(){thumbBusy=false;pumpThumbs()};"
     "  it.im.onerror=function(){thumbBusy=false;pumpThumbs()};"
-    "  it.im.src=\"/thumb?name=\"+encodeURIComponent(it.name);"
+    "  it.im.src=(it.raw?\"/thumb?name=\":\"/img?name=\")+encodeURIComponent(it.name);"
     "}"
     "function reload(){"
-    "  fetch(\"/list\",{cache:\"no-store\"}).then(function(r){return r.json()}).then(function(j){"
+    "  var version=++listVersion;clearTimeout(listTimer);"
+    "  fetch(\"/list\",{cache:\"no-store\"}).then(function(r){if(!r.ok)throw new Error(r.status);return r.json()}).then(function(j){"
+    "    if(version!==listVersion)return;"
     "    $(\"iv\").value=String(j.interval);"
-    "    var g=$(\"grid\");g.innerHTML=\"\";thumbQueue.length=0;thumbBusy=false;"
-    "    $(\"empty\").style.display=j.files.length?\"none\":\"block\";"
+    "    var empty=$(\"empty\");empty.textContent=\"还没有图片\";empty.style.display=j.files.length?\"none\":\"block\";"
+    "    if(j.files.some(function(f){return f.gif}))listTimer=setTimeout(reload,3000);"
+    "    var key=JSON.stringify(j.files);if(key===listKey)return;listKey=key;"
+    "    var g=$(\"grid\");g.innerHTML=\"\";thumbQueue.length=0;"
     "    j.files.forEach(function(f){"
     "      var d=document.createElement(\"div\");d.className=\"item\"+(f.bad?\" bad\":\"\");"
     "      if(f.bad){"
@@ -191,30 +235,20 @@ static const char k_html[] =
     "        var bad=document.createElement(\"div\");"
     "        bad.style.cssText=\"width:100%;height:100%;background:#1a1010\";"
     "        d.appendChild(bad);"
-    "      } else if(f.raw){"
-    "        /* .bin 是设备原生位图（4 字节头 + RGB565），浏览器不能直接当图片显示。"
-    "           但格式极简单，这里直接取字节在 canvas 上还原 —— 不占设备 CPU，"
-    "           也不用在固件里塞 PNG 编码器。 */"
-    "        /* 设备端已编成 JPEG，这里就是一张普通图片 */"
+    "      } else {"
     "        var im=document.createElement(\"img\");"
     "        im.style.cssText=\"width:100%;height:100%;object-fit:contain;background:#000\";"
     "        d.appendChild(im);"
-    "        thumbQueue.push({im:im,name:f.name});"
-    "      } else {"
-    "        var im=document.createElement(\"img\");im.src=\"/img?name=\"+encodeURIComponent(f.name);"
-    "        d.appendChild(im);"
+    "        thumbQueue.push({im:im,name:f.name,raw:f.raw});"
     "      }"
     "      if(f.bad){var t=document.createElement(\"div\");t.className=\"warn\";t.textContent=\"文件损坏 请删除\";d.appendChild(t)}"
     "      else if(f.anim){var t=document.createElement(\"div\");t.className=\"gif\";t.textContent=\"ANIM\";d.appendChild(t)}"
-    "      var x=document.createElement(\"div\");x.className=\"del\";x.textContent=\"×\";"
-    "      x.onclick=function(){if(confirm(\"删除 \"+f.name+\" ?\")){"
-    "        fetch(\"/delete?name=\"+encodeURIComponent(f.name),{method:\"POST\",cache:\"no-store\"})"
-    "          .then(function(r){if(!r.ok)return r.text().then(function(t){alert(\"删除失败：\"+t)});reload()})"
-    "          .catch(function(e){alert(\"删除失败：\"+e)})}};"
+    "      var x=document.createElement(\"button\");x.type=\"button\";x.className=\"del\";x.textContent=\"×\";"
+    "      x.setAttribute(\"aria-label\",\"删除 \"+f.name);x.onclick=function(){chooseDelete(f.name)};"
     "      d.appendChild(x);g.appendChild(d);"
     "    });"
     "    pumpThumbs();"
-    "  }).catch(function(){})"
+    "  }).catch(function(){if(version===listVersion){$(\"empty\").textContent=\"读取图片列表失败，请刷新重试\";$(\"empty\").style.display=\"block\"}})"
     "}"
     "function wifistat(){"
     "  fetch(\"/wifi\").then(function(r){return r.json()}).then(function(j){"
@@ -257,25 +291,16 @@ static const char k_html[] =
     "  var im=new Image();"
     "  im.onload=function(){"
     "    var w=im.naturalWidth,h=im.naturalHeight;"
-    "    /* 一律输出 360x360 画布：设备侧 LVGL 8 的 lv_img_set_zoom 走 transform 分支，"
-    "       真机对 .bin 直接画不出（全黑）。所以缩放必须在这里做完。"
-    "       [!] 这块屏是**直径 360 的圆屏**，四角会被圆边切掉（见 sdgoods_ui.h）。"
-    "       按方形铺满画布，图的四个角就在圆外 —— 真机上就是「图被切得很厉害」。"
-    "       所以按「四角正好落在圆上」贴合：sh=360/sqrt(a^2+1)，sw=a*sh，"
-    "       方形图最大 254x254；其余填黑。 */"
-    "    var cw=360,ch=360;"
-    "    var k=360/Math.sqrt(w*w+h*h);"
-    "    /* k 已保证对角线=直径、四角落在圆上；再夹一下防取整越界 */"
-    "    var dw=Math.max(1,Math.min(cw,Math.round(w*k))),dh=Math.max(1,Math.min(ch,Math.round(h*k)));"
+    "    var cw=360,ch=360,side=Math.min(w,h);"
     "    var c=document.createElement(\"canvas\");c.width=cw;c.height=ch;"
     "    var g=c.getContext(\"2d\");g.fillStyle=\"#000\";g.fillRect(0,0,cw,ch);"
-    "    g.drawImage(im,Math.round((cw-dw)/2),Math.round((ch-dh)/2),dw,dh);"
+    "    g.drawImage(im,(w-side)/2,(h-side)/2,side,side,0,0,cw,ch);"
     "    var d=g.getImageData(0,0,cw,ch).data;"
     "    var buf=new ArrayBuffer(4+cw*ch*2);"
     "    var u=new Uint8Array(buf);var dv=new DataView(buf);"
     "    /* 头（小端 32 位，位域：cf 5 | always_zero 3 | reserved 2 | w 11 | h 11）："
-    "       cf=4 即 LV_IMG_CF_TRUE_COLOR（3 是 RAW_CHROMA_KEYED，内置解码器不认，会显示 No data） */"
-    "    dv.setUint32(0,(4|(cw<<10)|(ch<<21))>>>0,true);"
+    "       cf=4 is RGB565; bit 8 marks images already cropped to fill the screen. */"
+    "    dv.setUint32(0,(4|256|(cw<<10)|(ch<<21))>>>0,true);"
     "    /* 4x4 Bayer 抖动表：RGB565 每通道只有 5/6 位，直接截断会让渐变出现明显色带，"
     "       加一点有序抖动能把色带打散（代价是极细的纹理，肉眼看不出）。 */"
     "    var bay=[0,8,2,10,12,4,14,6,3,11,1,9,15,7,13,5];"
@@ -305,17 +330,18 @@ static const char k_html[] =
     "}"
     "function upload(list){"
     "  if(!list||!list.length)return;"
-    "  var i=0;"
+    "  var i=0,lastError=\"\";"
     "  function next(){"
-    "    if(i>=list.length){$(\"bar\").style.display=\"none\";$(\"stat\").textContent=\"完成\";reload();return}"
+    "    if(i>=list.length){$(\"bar\").style.display=\"none\";$(\"stat\").textContent=lastError||\"完成\";reload();return}"
     "    var f=list[i++];"
     "    $(\"bar\").style.display=\"block\";$(\"barf\").style.width=\"0\";"
     "    $(\"stat\").textContent=\"上传 \"+f.name+\" (\"+i+\"/\"+list.length+\")\";"
     "    var isGif=/(\\.gif)$/i.test(f.name)||f.type===\"image/gif\";"
-    "    if(isGif){send(f,f.name,f.size,0,0);return}"
+    "    var stem=f.name.replace(/\\.[^.]*$/,\"\").replace(/[^A-Za-z0-9._ -]/g,\"\").slice(0,42)||\"image\";"
+    "    if(isGif){send(f,stem+\".gif\",f.size,0,0);return}"
     "    toBin(f,function(b,w,h){"
-    "      if(!b){$(\"stat\").textContent=f.name+\" 读不出这张图\";setTimeout(next,400);return}"
-    "      send(b,f.name.replace(/\\.[^.]*$/,\"\")+\".bin\",b.size,w,h)"
+    "      if(!b){lastError=f.name+\" 读不出这张图\";setTimeout(next,400);return}"
+    "      send(b,stem+\".bin\",b.size,w,h)"
     "    })"
     "  }"
     "  function send(blob,name,size,w,h){"
@@ -324,10 +350,10 @@ static const char k_html[] =
     "    x.upload.onprogress=function(e){if(e.lengthComputable)$(\"barf\").style.width=(e.loaded/e.total*100)+\"%\"};"
     "    x.onload=function(){"
     "      if(x.status===200){$(\"stat\").textContent=name+\" 已上传 (\"+fmt(size)+(w?\" \"+w+\"x\"+h:\"\")+\")\"}"
-    "      else{$(\"stat\").textContent=name+\" 失败: \"+x.responseText}"
+    "      else{$(\"stat\").textContent=lastError=name+\" 失败: \"+x.responseText}"
     "      setTimeout(next,150)"
     "    };"
-    "    x.onerror=function(){$(\"stat\").textContent=\"网络错误\";setTimeout(next,300)};"
+    "    x.onerror=function(){$(\"stat\").textContent=lastError=name+\" 网络错误\";setTimeout(next,300)};"
     "    x.send(blob);"
     "  }"
     "  next();"
@@ -363,6 +389,9 @@ static bool query_get(const char *query, const char *key, char *out, size_t out_
                        : (b >= 0x41 && b <= 0x46) ? (b - 0x41 + 10)
                        : (b >= 0x61 && b <= 0x66) ? (b - 0x61 + 10) : -1;
                     if (hi >= 0 && lo >= 0) {
+                        if (hi == 0 && lo == 0) {
+                            return false;
+                        }
                         out[o++] = (char)((hi << 4) | lo);
                         p += 3;
                         continue;
@@ -372,7 +401,7 @@ static bool query_get(const char *query, const char *key, char *out, size_t out_
                 p++;
             }
             out[o] = 0;
-            return o > 0;
+            return o > 0 && (!*p || *p == '&');
         }
         const char *amp = strchr(p, (char)0x26);
         if (!amp) {
@@ -713,16 +742,8 @@ static esp_err_t h_list(httpd_req_t *req)
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store, no-cache, must-revalidate");
     httpd_resp_set_hdr(req, "Pragma", "no-cache");
-    const int n = badge_store_rescan();
-    /* This buffer must hold ONE complete file record. A name can be 39 bytes
-     * (sequence prefix + original name), and a record looks like
-     *   ,{"name":"...","gif":false,"raw":true,"anim":true,"bad":false}
-     * which is 98 characters. It used to be char[96] -- once the "anim" field
-     * was added it no longer fit, snprintf silently truncated, and the output
-     * became illegal JSON like {"files":[,{"name":"...","bad":fal]}.
-     * The browser r.json() threw, .catch swallowed it => the list was always
-     * empty. That is exactly the "web page shows no images" symptom. */
-    char buf[192];
+    const int n = badge_store_scan(s_web_files);
+    char buf[BADGE_NAME_MAX + 96];
     snprintf(buf, sizeof(buf), "{\"interval\":%d,\"files\":[", badge_store_interval());
     esp_err_t err = httpd_resp_sendstr_chunk(req, buf);
     for (int i = 0; err == ESP_OK && i < n; i++) {
@@ -730,12 +751,13 @@ static esp_err_t h_list(httpd_req_t *req)
          * 设备会跳过不显示；网页上要标出来，让用户点 × 删掉。 */
         /* "anim":true = .banim（预渲染动图）。它和 .bin 一样是原始 RGB565，
          * 网页用 canvas 还原首帧当缩略图，所以也标 raw。 */
+        const badge_file_t *f = &s_web_files[i];
         const int len = snprintf(buf, sizeof(buf), "%s{\"name\":\"%s\",\"gif\":%s,\"raw\":%s,\"anim\":%s,\"bad\":%s}",
-                                 (i == 0) ? "" : ",", badge_store_name(i),
-                                 badge_store_is_gif(i) ? "true" : "false",
-                                 (ext_is(badge_store_name(i), "bin") || badge_store_is_anim(i)) ? "true" : "false",
-                                 badge_store_is_anim(i) ? "true" : "false",
-                                 badge_store_is_bad(i) ? "true" : "false");
+                                 (i == 0) ? "" : ",", f->name,
+                                 f->gif ? "true" : "false",
+                                 (ext_is(f->name, "bin") || f->anim) ? "true" : "false",
+                                 f->anim ? "true" : "false",
+                                 f->bad ? "true" : "false");
         if (len < 0 || (size_t)len >= sizeof(buf)) {
             /* Fail loudly instead of emitting half a record that breaks JSON.parse. */
             ESP_LOGE(TAG, "list record truncated (need %d, have %u)", len, (unsigned)sizeof(buf));
@@ -755,7 +777,7 @@ static esp_err_t h_list(httpd_req_t *req)
 
 static esp_err_t h_upload(httpd_req_t *req)
 {
-    char name[64];
+    char name[CONFIG_HTTPD_MAX_URI_LEN + 1];
     if (!query_get(uri_query(req->uri), "name", name, sizeof(name))) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "missing name");
         return ESP_FAIL;
@@ -779,6 +801,9 @@ static esp_err_t h_upload(httpd_req_t *req)
     if (want > BADGE_MAX_BYTES) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "file too large");
         return ESP_FAIL;
+    }
+    if (badge_store_scan(s_web_files) >= BADGE_MAX_FILES) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "image library full");
     }
 
     badge_writer_t *w = badge_store_writer_open(name);
@@ -826,48 +851,8 @@ static esp_err_t h_upload(httpd_req_t *req)
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "incomplete image data");
         return ESP_FAIL;
     }
-    s_dirty = true;
+    atomic_fetch_or(&s_changes, BADGE_HTTPD_UPLOAD);
     ESP_LOGI(TAG, "upload ok: %s (%u bytes)", name, (unsigned)got);
-
-    /* GIF 不在设备上在线解码 —— 交给后台任务转成 .banim（预渲染好的 360x360 帧）。
-     * 真机实测 lv_gif 每帧要 397ms（LVGL 线程被占满 ⇒ 卡、手势失灵、轮播停），
-     * 而 .banim 播放每帧只要一次整屏重绘。转换要几秒，所以这里只排队、不等待：
-     * HTTP 立刻回 ok，屏幕上那张 GIF 先按老方式显示，转完自动替换。 */
-    if (ext_is(name, "gif")) {
-        /* 找到刚落盘的实际文件名（存盘时会加 <序号>_ 前缀） */
-        char stored[BADGE_NAME_MAX] = {0};
-        const size_t want_len = strlen(name);
-        for (int i = 0; i < badge_store_count(); i++) {
-            const char *fn = badge_store_name(i);
-            if (!fn) {
-                continue;
-            }
-            const size_t fl = strlen(fn);
-            if (fl >= want_len && strcmp(fn + (fl - want_len), name) == 0) {
-                snprintf(stored, sizeof(stored), "%s", fn);
-                break;
-            }
-        }
-        if (stored[0]) {
-            /* 输出名沿用同一个 <序号> 前缀 + .banim：轮播顺序保持不变 */
-            char out_name[BADGE_NAME_MAX];
-            snprintf(out_name, sizeof(out_name), "%s", stored);
-            char *dot = strrchr(out_name, '.');
-            if (dot) {
-                *dot = 0;
-            }
-            strlcat(out_name, BADGE_ANIM_EXT, sizeof(out_name));
-
-            for (int i = 0; i < badge_store_count(); i++) {
-                if (badge_store_name(i) && strcmp(badge_store_name(i), stored) == 0) {
-                    if (!badge_anim_queue_gif(badge_store_fs_path(i), badge_store_path(i), out_name)) {
-                        ESP_LOGW(TAG, "cannot queue anim conversion for %s", stored);
-                    }
-                    break;
-                }
-            }
-        }
-    }
 
     httpd_resp_set_type(req, "text/plain");
     return httpd_resp_sendstr(req, "ok");
@@ -875,20 +860,28 @@ static esp_err_t h_upload(httpd_req_t *req)
 
 static esp_err_t h_delete(httpd_req_t *req)
 {
-    char name[64];
+    char name[BADGE_NAME_MAX];
     if (!query_get(uri_query(req->uri), "name", name, sizeof(name))) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "missing name");
         return ESP_FAIL;
     }
-    const esp_err_t err = badge_store_delete(name);
-    s_dirty = true;
-    httpd_resp_set_type(req, "text/plain");
-    if (err != ESP_OK) {
-        /* 明确告诉网页「这个文件已经不在了」。以前返 200 + "not found"，
-         * JS 看不出区别，刷新后图还在就像「删不掉」。 */
-        httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "not found");
-        return ESP_FAIL;
+    esp_err_t err = badge_store_delete(name);
+    for (int retry = 0; err == ESP_ERR_TIMEOUT && retry < 3; retry++) {
+        vTaskDelay(pdMS_TO_TICKS(150));
+        err = badge_store_delete(name);
     }
+    if (err == ESP_ERR_INVALID_ARG) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid name");
+    }
+    if (err == ESP_ERR_TIMEOUT) {
+        httpd_resp_set_status(req, "409 Conflict");
+        return httpd_resp_sendstr(req, "file busy; retry shortly");
+    }
+    if (err != ESP_OK && err != ESP_ERR_NOT_FOUND) {
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "delete failed");
+    }
+    atomic_fetch_or(&s_changes, BADGE_HTTPD_REFRESH);
+    httpd_resp_set_type(req, "text/plain");
     return httpd_resp_sendstr(req, "ok");
 }
 
@@ -899,7 +892,7 @@ static esp_err_t h_interval(httpd_req_t *req)
     if (query_get(uri_query(req->uri), "sec", v, sizeof(v))) {
         sec = atoi(v);
         badge_store_set_interval(sec);
-        s_dirty = true;
+        atomic_fetch_or(&s_changes, BADGE_HTTPD_REFRESH);
     }
     char out[32];
     snprintf(out, sizeof(out), "%d", sec);
@@ -909,26 +902,13 @@ static esp_err_t h_interval(httpd_req_t *req)
 
 static esp_err_t h_img(httpd_req_t *req)
 {
-    char name[64];
+    char name[BADGE_NAME_MAX];
     if (!query_get(uri_query(req->uri), "name", name, sizeof(name))) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "missing name");
         return ESP_FAIL;
     }
-    /* 只允许访问本 app 目录里已登记的文件名，杜绝路径穿越 */
-    int idx = -1;
-    for (int i = 0; i < badge_store_count(); i++) {
-        if (strcmp(badge_store_name(i), name) == 0) {
-            idx = i;
-            break;
-        }
-    }
-    if (idx < 0) {
-        httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "not found");
-        return ESP_FAIL;
-    }
-
-    const char *path = badge_store_fs_path(idx);
-    if (!path) {
+    char path[BADGE_PATH_MAX];
+    if (!badge_store_file_path(name, path)) {
         httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "not found");
         return ESP_FAIL;
     }
@@ -942,7 +922,7 @@ static esp_err_t h_img(httpd_req_t *req)
     const bool png = ext_is(name, "png");
     /* .bin 是 LVGL 原生位图，浏览器不认识，给 octet-stream 只会触发下载；
      * 这里没有在线预览的需求（缩略图由网页用占位块代替），随便给个图片 MIME 更安全。 */
-    const bool anim = badge_store_is_anim(idx);
+    const bool anim = ext_is(name, "banim");
     httpd_resp_set_type(req, gif ? "image/gif" : png ? "image/png" :
                              anim ? "application/octet-stream" : "image/bmp");
     /* 同名文件重传后 URL 不变，不禁缓存会让人看到旧图 */
@@ -987,24 +967,18 @@ static esp_err_t h_img(httpd_req_t *req)
 
 static esp_err_t h_thumb(httpd_req_t *req)
 {
-    char name[64];
+    char name[BADGE_NAME_MAX];
     if (!query_get(uri_query(req->uri), "name", name, sizeof(name))) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "missing name");
         return ESP_FAIL;
     }
-    int idx = -1;
-    for (int i = 0; i < badge_store_count(); i++) {
-        if (strcmp(badge_store_name(i), name) == 0) {
-            idx = i;
-            break;
-        }
-    }
-    if (idx < 0) {
+    char path[BADGE_PATH_MAX];
+    if ((!ext_is(name, "bin") && !ext_is(name, "banim")) ||
+        !badge_store_file_path(name, path)) {
         httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "not found");
         return ESP_FAIL;
     }
-    const char *fp = badge_store_fs_path(idx);
-    FILE *f = fp ? fopen(fp, "rb") : NULL;
+    FILE *f = fopen(path, "rb");
     if (!f) {
         httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "open failed");
         return ESP_FAIL;
@@ -1168,13 +1142,9 @@ esp_err_t badge_httpd_wifi_join(const char *ssid, const char *pass)
     return wifi_use_sta(ssid, pass);
 }
 
-bool badge_httpd_take_dirty(void)
+unsigned badge_httpd_take_changes(void)
 {
-    if (!s_dirty) {
-        return false;
-    }
-    s_dirty = false;
-    return true;
+    return atomic_exchange(&s_changes, 0);
 }
 
 /* 把射频切成 AP 并起热点（不动 httpd，httpd 与射频模式解耦后可在两种模式间切换）。 */
