@@ -295,6 +295,9 @@ esp_err_t badge_anim_convert_gif(const char *gif_fs_path, const char *gif_lv_pat
         const uint32_t this_delay = (uint32_t)gif->gce.delay * 10u;
         if (idx % stride == 0) {
             delay_sum += this_delay;
+            /* The decoder advances its canvas even when we skip an output frame.
+             * gd_render_frame only paints the current rectangle and skips transparent pixels. */
+            memcpy(tmp, gif->canvas, src_bytes);
             gd_render_frame(gif, tmp);
             badge_render_cover((const uint16_t *)tmp, gif->width, gif->height,
                                gif->width, (uint16_t *)out);
